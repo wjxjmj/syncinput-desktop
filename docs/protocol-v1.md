@@ -29,7 +29,7 @@ The server checks `SYNCINPUT_TOKEN` when it is set.
   "token": "secret",
   "capabilities": {
     "compression": ["none", "zstd"],
-    "patch": false,
+    "patch": true,
     "assets": true
   }
 }
@@ -52,7 +52,7 @@ upload. Edit messages do not carry tokens.
   "capabilities": {
     "compression": ["none", "zstd"],
     "compression_min_bytes": 1024,
-    "patch": false,
+    "patch": true,
     "assets": true,
     "max_message_bytes": 2097152,
     "max_document_bytes": 1048576,
@@ -131,24 +131,53 @@ other clients.
 If `base_rev` is stale, the server sends `conflict` with the latest state.
 The client should replace its local state or rebase a future patch.
 
-## Future Patch Message
+## Text Patch Message
 
-The v1 server advertises `patch: false`. The reserved shape is:
+For ordinary text input, clients should prefer `edit.patch` over `edit.full`.
+Patch offsets use UTF-16 code units, matching JavaScript `String.length` and
+Android/Kotlin `String.length`. This keeps Chinese text, Latin text, and most
+mobile edits aligned with client-side cursor positions.
 
 ```json
 {
   "type": "edit.patch",
   "v": 1,
+  "room_id": "default",
+  "device_id": "android_01",
+  "seq": 8,
   "base_rev": 12,
-  "payload": {
-    "ops": [
-      { "retain": 5 },
-      { "delete": 2 },
-      { "insert": "abc" }
-    ]
+  "patch": {
+    "kind": "text",
+    "start": 5,
+    "end": 7,
+    "text": "abc"
   }
 }
 ```
+
+The server applies the replacement to the authoritative text payload, assigns a
+new revision, sends `ack` to the sender, and broadcasts `remote.patch` to peers
+that advertised `"patch": true`:
+
+```json
+{
+  "type": "remote.patch",
+  "v": 1,
+  "room_id": "default",
+  "device_id": "android_01",
+  "rev": 13,
+  "patch": {
+    "kind": "text",
+    "start": 5,
+    "end": 7,
+    "text": "abc"
+  }
+}
+```
+
+Peers without patch support receive a normal `remote.edit` full payload. If the
+server cannot apply a patch, the sender receives `conflict` or `apply_failed`
+and should request or accept the full room state.
 
 ## Assets
 
@@ -196,6 +225,8 @@ Compression is required as a protocol capability, not for every message.
 - Small edit messages should usually stay uncompressed.
 - `state`, `remote.edit`, and other large payloads may use zstd binary frames
   when the client advertised `"zstd"`.
+- `edit.patch` and `remote.patch` are intentionally small and normally stay as
+  JSON text frames.
 - The default compression threshold is 1024 bytes.
 - Authentication is kept out of edit messages, so document compression does not
   mix user-controlled text with the auth token.

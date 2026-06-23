@@ -1,14 +1,21 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use serde_json::Value;
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio::sync::{RwLock, mpsc::UnboundedSender};
+use tokio::sync::{Mutex, RwLock, mpsc::UnboundedSender};
+use tokio::task::JoinHandle;
+use tokio::time::sleep;
+use tracing::warn;
 use uuid::Uuid;
 
-use crate::protocol::{Peer, ack, conflict, presence, remote_edit, serialized_size, validate_id};
+use crate::protocol::{
+    Peer, ReplacePatch, ack, conflict, presence, remote_edit, remote_patch, serialized_size,
+    validate_id,
+};
 use crate::storage::{Storage, StoredRoom, now_unix_ms};
 
 #[derive(Debug, Clone)]
@@ -22,6 +29,7 @@ struct ClientSession {
     client_id: u64,
     device_id: String,
     device_name: Option<String>,
+    supports_patch: bool,
     tx: UnboundedSender<OutboundMessage>,
 }
 
@@ -50,6 +58,7 @@ pub enum ApplyResult {
 pub struct Rooms {
     storage: Storage,
     inner: RwLock<HashMap<String, Room>>,
+    pending_saves: Mutex<HashMap<String, JoinHandle<()>>>,
     next_client_id: AtomicU64,
     server_id: String,
     max_document_bytes: usize,
@@ -60,6 +69,7 @@ impl Rooms {
         Arc::new(Self {
             storage,
             inner: RwLock::new(HashMap::new()),
+            pending_saves: Mutex::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             server_id: Uuid::new_v4().to_string(),
             max_document_bytes,
@@ -76,6 +86,7 @@ impl Rooms {
         device_id: &str,
         device_name: Option<String>,
         room_password: Option<&str>,
+        supports_patch: bool,
         tx: UnboundedSender<OutboundMessage>,
     ) -> Result<JoinSnapshot> {
         validate_id("room_id", room_id).map_err(anyhow::Error::msg)?;
@@ -117,6 +128,7 @@ impl Rooms {
                 client_id,
                 device_id: device_id.to_owned(),
                 device_name,
+                supports_patch,
                 tx,
             });
 
@@ -222,7 +234,7 @@ impl Rooms {
             (store, recipients, outbound, result)
         };
 
-        self.storage.save_room(&store).await?;
+        self.schedule_save(store).await;
         for tx in recipients {
             let _ = tx.send(OutboundMessage {
                 value: outbound.clone(),
@@ -231,6 +243,108 @@ impl Rooms {
         }
 
         Ok(result)
+    }
+
+    pub async fn apply_patch(
+        &self,
+        room_id: &str,
+        source_client_id: u64,
+        source_device_id: &str,
+        seq: Option<u64>,
+        base_rev: u64,
+        patch: ReplacePatch,
+    ) -> Result<ApplyResult> {
+        validate_id("room_id", room_id).map_err(anyhow::Error::msg)?;
+        validate_id("device_id", source_device_id).map_err(anyhow::Error::msg)?;
+
+        if patch.kind != "text" {
+            return Err(anyhow!("unsupported patch kind: {}", patch.kind));
+        }
+
+        let (store, recipients, patch_message, full_message, result) = {
+            let mut rooms = self.inner.write().await;
+            let room = rooms
+                .get_mut(room_id)
+                .ok_or_else(|| anyhow!("room is not active"))?;
+
+            if base_rev != room.rev {
+                let message = conflict(room_id, seq, room.rev, room.payload.clone());
+                return Ok(ApplyResult::Conflict { message });
+            }
+
+            let current_text = room
+                .payload
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("patch requires text payload"))?;
+            let next_text = apply_text_replace(current_text, &patch)?;
+            let payload = json!({
+                "kind": "text",
+                "text": next_text
+            });
+
+            let payload_size = serialized_size(&payload);
+            if payload_size > self.max_document_bytes {
+                return Err(anyhow!(
+                    "payload too large: {payload_size} > {}",
+                    self.max_document_bytes
+                ));
+            }
+
+            room.rev += 1;
+            room.payload = payload.clone();
+            let rev = room.rev;
+            let recipients = room
+                .clients
+                .iter()
+                .filter(|client| client.client_id != source_client_id)
+                .map(|client| (client.tx.clone(), client.supports_patch))
+                .collect::<Vec<_>>();
+            let patch_message = remote_patch(room_id, source_device_id, rev, patch);
+            let full_message = remote_edit(room_id, source_device_id, rev, payload.clone());
+            let store = StoredRoom {
+                room_id: room_id.to_owned(),
+                password_hash: room.password_hash.clone(),
+                rev,
+                payload,
+                updated_at_unix_ms: now_unix_ms(),
+            };
+            let result = ApplyResult::Applied {
+                ack: ack(room_id, seq, rev),
+            };
+            (store, recipients, patch_message, full_message, result)
+        };
+
+        self.schedule_save(store).await;
+        for (tx, supports_patch) in recipients {
+            let _ = tx.send(OutboundMessage {
+                value: if supports_patch {
+                    patch_message.clone()
+                } else {
+                    full_message.clone()
+                },
+                compressible: !supports_patch,
+            });
+        }
+
+        Ok(result)
+    }
+
+    async fn schedule_save(&self, store: StoredRoom) {
+        let mut pending = self.pending_saves.lock().await;
+        if let Some(handle) = pending.remove(&store.room_id) {
+            handle.abort();
+        }
+        let storage = self.storage.clone();
+        let room_id = store.room_id.clone();
+        let task_room_id = room_id.clone();
+        let handle = tokio::spawn(async move {
+            sleep(Duration::from_millis(350)).await;
+            if let Err(err) = storage.save_room(&store).await {
+                warn!("save room {} failed: {}", task_room_id, err);
+            }
+        });
+        pending.insert(room_id, handle);
     }
 
     async fn broadcast_presence(&self, room_id: &str) {
@@ -258,12 +372,76 @@ impl Rooms {
     }
 }
 
+fn apply_text_replace(current: &str, patch: &ReplacePatch) -> Result<String> {
+    if patch.start > patch.end {
+        return Err(anyhow!("patch start is after end"));
+    }
+    let start = utf16_index_to_byte_index(current, patch.start)
+        .ok_or_else(|| anyhow!("patch start is not on a character boundary"))?;
+    let end = utf16_index_to_byte_index(current, patch.end)
+        .ok_or_else(|| anyhow!("patch end is not on a character boundary"))?;
+    if start > end {
+        return Err(anyhow!("patch byte start is after end"));
+    }
+
+    let mut next = String::with_capacity(current.len() + patch.text.len());
+    next.push_str(&current[..start]);
+    next.push_str(&patch.text);
+    next.push_str(&current[end..]);
+    Ok(next)
+}
+
+fn utf16_index_to_byte_index(text: &str, target: usize) -> Option<usize> {
+    let mut units = 0;
+    for (byte_index, ch) in text.char_indices() {
+        if units == target {
+            return Some(byte_index);
+        }
+        units += ch.len_utf16();
+        if units > target {
+            return None;
+        }
+    }
+    if units == target {
+        Some(text.len())
+    } else {
+        None
+    }
+}
+
 fn room_password_hash(room_id: &str, room_password: Option<&str>) -> Result<String> {
     let password = room_password
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("room password is required"))?;
     Ok(hash_room_password(room_id, password))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_replace_uses_utf16_indices() {
+        let patch = ReplacePatch {
+            kind: "text".to_owned(),
+            start: 1,
+            end: 2,
+            text: "好".to_owned(),
+        };
+        assert_eq!(apply_text_replace("a你b", &patch).unwrap(), "a好b");
+    }
+
+    #[test]
+    fn text_replace_rejects_split_surrogate_pair() {
+        let patch = ReplacePatch {
+            kind: "text".to_owned(),
+            start: 1,
+            end: 2,
+            text: "x".to_owned(),
+        };
+        assert!(apply_text_replace("😀", &patch).is_err());
+    }
 }
 
 fn verify_room_password(

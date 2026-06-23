@@ -109,13 +109,13 @@ class WebSocket:
         return data
 
 
-def hello(room, device, token, room_password=None):
+def hello(room, device, token, room_password=None, patch=False):
     msg = {
         "type": "client.hello",
         "v": 1,
         "room_id": room,
         "device_id": device,
-        "capabilities": {"compression": ["none"], "patch": False, "assets": True},
+        "capabilities": {"compression": ["none"], "patch": patch, "assets": True},
     }
     if token:
         msg["token"] = token
@@ -144,8 +144,8 @@ def main():
     a = WebSocket(args.url)
     b = WebSocket(args.url)
     try:
-        a.send_json(hello(args.room, "smoke_a", args.token, args.room_password))
-        b.send_json(hello(args.room, "smoke_b", args.token, args.room_password))
+        a.send_json(hello(args.room, "smoke_a", args.token, args.room_password, patch=True))
+        b.send_json(hello(args.room, "smoke_b", args.token, args.room_password, patch=True))
 
         recv_until(a, "server.hello")
         state_a = recv_until(a, "state")
@@ -170,19 +170,19 @@ def main():
         assert remote["payload"]["text"] == "from-a", remote
 
         b.send_json({
-            "type": "edit.full",
+            "type": "edit.patch",
             "v": 1,
             "room_id": args.room,
             "device_id": "smoke_b",
             "seq": 2,
             "base_rev": 1,
-            "payload": {"kind": "text", "text": "from-b"},
+            "patch": {"kind": "text", "start": 5, "end": 6, "text": "b"},
         })
         ack = recv_until(b, "ack")
-        remote = recv_until(a, "remote.edit")
+        remote = recv_until(a, "remote.patch")
         assert ack["rev"] == 2, ack
         assert remote["rev"] == 2, remote
-        assert remote["payload"]["text"] == "from-b", remote
+        assert remote["patch"]["text"] == "b", remote
 
         print(f"OK room={args.room} final_rev=2")
     finally:

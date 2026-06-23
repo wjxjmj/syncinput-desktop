@@ -51,12 +51,37 @@ pub struct EditFull {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplacePatch {
+    #[serde(default = "default_patch_kind")]
+    pub kind: String,
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditPatch {
+    #[serde(default = "default_version")]
+    pub v: u16,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    pub base_rev: u64,
+    pub patch: ReplacePatch,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
     #[serde(rename = "client.hello")]
     ClientHello(ClientHello),
     #[serde(rename = "edit.full")]
     EditFull(EditFull),
+    #[serde(rename = "edit.patch")]
+    EditPatch(EditPatch),
     #[serde(rename = "state.get")]
     StateGet {
         #[serde(default)]
@@ -107,7 +132,7 @@ pub fn server_hello(
         "capabilities": {
             "compression": ["none", "zstd"],
             "compression_min_bytes": limits.compression_min_bytes,
-            "patch": false,
+            "patch": true,
             "assets": true,
             "max_message_bytes": limits.max_message_bytes,
             "max_document_bytes": limits.max_document_bytes,
@@ -144,6 +169,17 @@ pub fn remote_edit(room_id: &str, device_id: &str, rev: u64, payload: Value) -> 
         "device_id": device_id,
         "rev": rev,
         "payload": payload
+    })
+}
+
+pub fn remote_patch(room_id: &str, device_id: &str, rev: u64, patch: ReplacePatch) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "remote.patch",
+        "room_id": room_id,
+        "device_id": device_id,
+        "rev": rev,
+        "patch": patch
     })
 }
 
@@ -211,4 +247,8 @@ pub fn serialized_size(value: &Value) -> usize {
 
 fn default_version() -> u16 {
     PROTOCOL_VERSION
+}
+
+fn default_patch_kind() -> String {
+    "text".to_owned()
 }

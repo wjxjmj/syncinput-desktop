@@ -362,6 +362,7 @@ let wsProtocol = "legacy";
 let remoteRev = 0;
 let syncSeq = 0;
 let remoteLastErrorAt = 0;
+let syncedText = "";
 let deviceId = localStorage.getItem("deviceId");
 if (!deviceId) {
   const randomId = globalThis.crypto && globalThis.crypto.randomUUID
@@ -973,7 +974,7 @@ function sendRemoteHello() {
     room_password: setSyncPassword.value.trim(),
     device_id: deviceId,
     device_name: "Windows",
-    capabilities: { compression: ["none"], patch: false, assets: true }
+    capabilities: { compression: ["none"], patch: true, assets: true }
   };
   if (setRemoteToken.value.trim()) hello.token = setRemoteToken.value.trim();
   ws.send(JSON.stringify(hello));
@@ -984,11 +985,26 @@ function applyRemotePayload(payload) {
   syncing = true;
   if (payload.kind === "html") {
     editor.innerHTML = payload.html || "";
+    syncedText = editor.textContent || "";
   } else {
-    editor.textContent = payload.text || "";
+    syncedText = payload.text || "";
+    editor.textContent = syncedText;
   }
   syncing = false;
   autoCopyState();
+}
+
+function applyRemoteTextPatch(patch) {
+  if (!patch || chatMode || patch.kind !== "text") return false;
+  const current = editor.textContent || "";
+  if (patch.start < 0 || patch.end < patch.start || patch.end > current.length) return false;
+  const next = current.slice(0, patch.start) + (patch.text || "") + current.slice(patch.end);
+  syncing = true;
+  editor.textContent = next;
+  syncedText = next;
+  syncing = false;
+  autoCopyState();
+  return true;
 }
 
 function handleRemoteMessage(msg) {
@@ -1001,6 +1017,9 @@ function handleRemoteMessage(msg) {
   } else if (msg.type === "remote.edit") {
     remoteRev = msg.rev || remoteRev;
     applyRemotePayload(msg.payload);
+  } else if (msg.type === "remote.patch") {
+    remoteRev = msg.rev || remoteRev;
+    if (!applyRemoteTextPatch(msg.patch)) requestRemoteState();
   } else if (msg.type === "ack") {
     remoteRev = msg.rev || remoteRev;
   } else if (msg.type === "conflict") {
@@ -1010,6 +1029,12 @@ function handleRemoteMessage(msg) {
     updateRemotePresence(msg.count || 1);
   } else if (msg.type === "error") {
     showRemoteError(msg.code || "error", msg.message || "");
+  }
+}
+
+function requestRemoteState() {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "state.get" }));
   }
 }
 
@@ -1118,29 +1143,68 @@ function connect() {
 function sendSync() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   if (wsProtocol === "remote") {
+    const text = editor.textContent || "";
+    const richContent = Boolean(editor.querySelector("img"));
+    const patch = richContent ? null : buildTextPatch(syncedText, text);
+    if (!richContent && !patch) return;
+    const baseRev = remoteRev;
     syncSeq += 1;
-    ws.send(JSON.stringify({
-      type: "edit.full",
-      v: 1,
-      room_id: normalizeSyncId(setSyncId.value) || "default",
-      device_id: deviceId,
-      seq: syncSeq,
-      base_rev: remoteRev,
-      payload: {
-        kind: "html",
-        html: editor.innerHTML,
-        text: editor.textContent
-      }
-    }));
+    if (patch) {
+      ws.send(JSON.stringify({
+        type: "edit.patch",
+        v: 1,
+        room_id: normalizeSyncId(setSyncId.value) || "default",
+        device_id: deviceId,
+        seq: syncSeq,
+        base_rev: baseRev,
+        patch
+      }));
+    } else {
+      ws.send(JSON.stringify({
+        type: "edit.full",
+        v: 1,
+        room_id: normalizeSyncId(setSyncId.value) || "default",
+        device_id: deviceId,
+        seq: syncSeq,
+        base_rev: baseRev,
+        payload: richContent
+          ? { kind: "html", html: editor.innerHTML, text }
+          : { kind: "text", text }
+      }));
+    }
+    syncedText = text;
+    remoteRev = baseRev + 1;
     return;
   }
   ws.send(JSON.stringify({ type: "content", data: editor.innerHTML }));
 }
 
-editor.addEventListener("keyup", () => {
+function buildTextPatch(before, after) {
+  if (before === after) return null;
+  let start = 0;
+  const beforeLen = before.length;
+  const afterLen = after.length;
+  while (start < beforeLen && start < afterLen && before[start] === after[start]) {
+    start += 1;
+  }
+  let beforeEnd = beforeLen;
+  let afterEnd = afterLen;
+  while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] === after[afterEnd - 1]) {
+    beforeEnd -= 1;
+    afterEnd -= 1;
+  }
+  return {
+    kind: "text",
+    start,
+    end: beforeEnd,
+    text: after.slice(start, afterEnd)
+  };
+}
+
+editor.addEventListener("input", () => {
   if (syncing || chatMode) return;
   clearTimeout(debounceTimer);
-  debounceTimer = setTimeout(sendSync, 200);
+  debounceTimer = setTimeout(sendSync, 60);
   autoCopyState();
 });
 

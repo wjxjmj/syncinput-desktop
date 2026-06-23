@@ -174,6 +174,7 @@ async fn handle_socket(mut socket: WebSocket, app: AppState) {
     }
 
     let supports_zstd = hello.capabilities.supports_zstd();
+    let supports_patch = hello.capabilities.patch;
     let room_id = hello.room_id.clone();
     let device_id = hello.device_id.clone();
     let (tx, mut rx) = mpsc::unbounded_channel::<OutboundMessage>();
@@ -185,6 +186,7 @@ async fn handle_socket(mut socket: WebSocket, app: AppState) {
             &device_id,
             hello.device_name.clone(),
             hello.room_password.as_deref(),
+            supports_patch,
             tx,
         )
         .await
@@ -382,6 +384,66 @@ async fn handle_client_message(
                     edit.seq,
                     edit.base_rev,
                     edit.payload,
+                )
+                .await
+            {
+                Ok(ApplyResult::Applied { ack, .. }) => {
+                    send_direct(socket, ack, supports_zstd, false, &app.config)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                Ok(ApplyResult::Conflict { message, .. }) => {
+                    send_direct(socket, message, supports_zstd, true, &app.config)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                Err(err) => {
+                    send_direct(
+                        socket,
+                        error("apply_failed", err.to_string()),
+                        supports_zstd,
+                        false,
+                        &app.config,
+                    )
+                    .await
+                    .map_err(|_| ())?;
+                }
+            }
+        }
+        ClientMessage::EditPatch(edit) => {
+            if edit
+                .room_id
+                .as_deref()
+                .is_some_and(|edit_room| edit_room != room_id)
+                || edit
+                    .device_id
+                    .as_deref()
+                    .is_some_and(|edit_device| edit_device != device_id)
+            {
+                send_direct(
+                    socket,
+                    error(
+                        "bad_message",
+                        "room_id or device_id does not match this session",
+                    ),
+                    supports_zstd,
+                    false,
+                    &app.config,
+                )
+                .await
+                .map_err(|_| ())?;
+                return Ok(());
+            }
+
+            match app
+                .rooms
+                .apply_patch(
+                    room_id,
+                    client_id,
+                    device_id,
+                    edit.seq,
+                    edit.base_rev,
+                    edit.patch,
                 )
                 .await
             {

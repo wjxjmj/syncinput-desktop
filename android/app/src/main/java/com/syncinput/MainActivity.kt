@@ -106,6 +106,7 @@ class MainActivity : Activity() {
     private var syncingFromRemote = false
     private var remoteRev = 0L
     private var syncSeq = 0L
+    private var syncedEditorText = ""
     private var deviceId = ""
     private val sendSyncRunnable = Runnable { sendCurrentContent() }
     private val reconnectRunnable = Runnable { connectSync() }
@@ -650,6 +651,7 @@ class MainActivity : Activity() {
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
         remoteRev = 0L
+        syncedEditorText = editor.text?.toString().orEmpty()
         Log.i(
             TAG,
             "connectSync wsUrl=$wsUrl remoteEnabled=$remoteEnabled tokenPresent=${accessToken.isNotBlank()}"
@@ -727,7 +729,7 @@ class MainActivity : Activity() {
             .put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             .put("capabilities", JSONObject()
                 .put("compression", org.json.JSONArray().put("none"))
-                .put("patch", false)
+                .put("patch", true)
                 .put("assets", false)
             )
         if (connectRoomPassword.isNotBlank()) {
@@ -768,6 +770,15 @@ class MainActivity : Activity() {
                 remoteRev = msg.optLong("rev", remoteRev)
                 applyRemotePayload(msg.optJSONObject("payload"))
                 setStatusMessage("收到远端修改")
+            }
+            "remote.patch" -> {
+                syncProtocol = SyncProtocol.REMOTE
+                remoteRev = msg.optLong("rev", remoteRev)
+                if (!applyRemotePatch(msg.optJSONObject("patch"))) {
+                    requestRemoteState()
+                } else {
+                    setStatusMessage("Remote edit received")
+                }
             }
             "ack" -> {
                 syncProtocol = SyncProtocol.REMOTE
@@ -813,12 +824,39 @@ class MainActivity : Activity() {
 
     private fun applyRemoteText(text: String) {
         if (!::editor.isInitialized) return
-        if (editor.text?.toString() == text) return
+        if (editor.text?.toString() == text) {
+            syncedEditorText = text
+            return
+        }
         syncingFromRemote = true
         editor.setText(text)
         editor.setSelection(editor.text?.length ?: 0)
         syncingFromRemote = false
         lastEditorText = text.trim()
+        syncedEditorText = text
+    }
+
+    private fun applyRemotePatch(patch: JSONObject?): Boolean {
+        if (patch == null || patch.optString("kind", "text") != "text") return false
+        if (!::editor.isInitialized) return false
+        val current = editor.text?.toString().orEmpty()
+        val start = patch.optInt("start", -1)
+        val end = patch.optInt("end", -1)
+        if (start < 0 || end < start || end > current.length) return false
+        val insert = patch.optString("text", "")
+        syncingFromRemote = true
+        editor.text?.replace(start, end, insert)
+        val next = editor.text?.toString().orEmpty()
+        val selection = (start + insert.length).coerceAtMost(editor.text?.length ?: 0)
+        editor.setSelection(selection)
+        syncingFromRemote = false
+        lastEditorText = next.trim()
+        syncedEditorText = next
+        return true
+    }
+
+    private fun requestRemoteState() {
+        syncSocket?.send(JSONObject().put("type", "state.get").toString())
     }
 
     private fun scheduleSyncSend() {
@@ -840,19 +878,43 @@ class MainActivity : Activity() {
     }
 
     private fun sendRemoteEdit(webSocket: WebSocket, text: String) {
+        val patch = buildTextPatch(syncedEditorText, text) ?: return
+        val baseRev = remoteRev
         syncSeq += 1
-        val payload = JSONObject()
-            .put("kind", "text")
-            .put("text", text)
         val edit = JSONObject()
-            .put("type", "edit.full")
+            .put("type", "edit.patch")
             .put("v", 1)
             .put("room_id", effectiveRoomId())
             .put("device_id", deviceId)
             .put("seq", syncSeq)
-            .put("base_rev", remoteRev)
-            .put("payload", payload)
-        webSocket.send(edit.toString())
+            .put("base_rev", baseRev)
+            .put("patch", JSONObject()
+                .put("kind", "text")
+                .put("start", patch.start)
+                .put("end", patch.end)
+                .put("text", patch.text)
+            )
+        if (webSocket.send(edit.toString())) {
+            syncedEditorText = text
+            remoteRev = baseRev + 1
+        }
+    }
+
+    private fun buildTextPatch(before: String, after: String): TextPatch? {
+        if (before == after) return null
+        var start = 0
+        val beforeLength = before.length
+        val afterLength = after.length
+        while (start < beforeLength && start < afterLength && before[start] == after[start]) {
+            start += 1
+        }
+        var beforeEnd = beforeLength
+        var afterEnd = afterLength
+        while (beforeEnd > start && afterEnd > start && before[beforeEnd - 1] == after[afterEnd - 1]) {
+            beforeEnd -= 1
+            afterEnd -= 1
+        }
+        return TextPatch(start, beforeEnd, after.substring(start, afterEnd))
     }
 
     private fun sendLegacyEdit(webSocket: WebSocket, text: String) {
@@ -2014,6 +2076,12 @@ class MainActivity : Activity() {
         val roomPassword: String?
     )
 
+    private data class TextPatch(
+        val start: Int,
+        val end: Int,
+        val text: String
+    )
+
     private enum class SyncProtocol {
         UNKNOWN,
         REMOTE,
@@ -2039,7 +2107,7 @@ class MainActivity : Activity() {
         const val FONT_MONO = "mono"
         const val DEFAULT_FONT_SIZE = 21f
         const val DEFAULT_ROOM_ID = "default"
-        const val SYNC_DEBOUNCE_MS = 200L
+        const val SYNC_DEBOUNCE_MS = 60L
         const val RECONNECT_DELAY_MS = 2000L
         const val MENU_ANIM_MS = 240L
         const val SECTION_ANIM_MS = 180L
