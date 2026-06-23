@@ -366,6 +366,8 @@ let syncedText = "";
 let pendingSends = new Map();
 let lastAckRtt = null;
 let isComposing = false;
+let forceNextFullSync = false;
+let recoverLocalTextAfterState = null;
 let deviceId = localStorage.getItem("deviceId");
 if (!deviceId) {
   const randomId = globalThis.crypto && globalThis.crypto.randomUUID
@@ -995,6 +997,15 @@ function applyRemotePayload(payload) {
   }
   syncing = false;
   autoCopyState();
+  if (recoverLocalTextAfterState !== null) {
+    const localText = recoverLocalTextAfterState;
+    recoverLocalTextAfterState = null;
+    if (localText !== syncedText) {
+      restoreLocalTextForRetry(localText);
+      forceNextFullSync = true;
+      queueImmediateRemoteSync();
+    }
+  }
 }
 
 function applyRemoteTextPatch(patch) {
@@ -1027,8 +1038,8 @@ function replaceEditorTextRange(start, end, insert) {
   return true;
 }
 
-function trackPendingSend(seq, clientTs) {
-  pendingSends.set(seq, clientTs);
+function trackPendingSend(seq, clientTs, text) {
+  pendingSends.set(seq, { clientTs, text });
   if (pendingSends.size > 64) {
     pendingSends.delete(pendingSends.keys().next().value);
   }
@@ -1037,12 +1048,48 @@ function trackPendingSend(seq, clientTs) {
 function handleRemoteAck(msg) {
   remoteRev = msg.rev || remoteRev;
   const seq = msg.seq;
-  const sentAt = Number.isFinite(msg.client_ts) ? msg.client_ts : pendingSends.get(seq);
+  const pending = pendingSends.get(seq);
+  const sentAt = Number.isFinite(msg.client_ts) ? msg.client_ts : pending?.clientTs;
   if (sentAt) {
     lastAckRtt = Math.max(0, Date.now() - sentAt);
     console.debug(`[sync] ack seq=${seq ?? "-"} rev=${remoteRev} rtt=${lastAckRtt}ms`);
   }
+  if (pending && typeof pending.text === "string") {
+    syncedText = pending.text;
+  }
   pendingSends.delete(seq);
+  if ((editor.textContent || "") !== syncedText) {
+    queueImmediateRemoteSync();
+  }
+}
+
+function hasPendingRemoteEdit() {
+  return pendingSends.size > 0;
+}
+
+function queueImmediateRemoteSync() {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(sendSync, 0);
+}
+
+function restoreLocalTextForRetry(text) {
+  syncing = true;
+  editor.textContent = text;
+  syncing = false;
+  autoCopyState();
+}
+
+function recoverFromRemoteConflict(payload, currentRev) {
+  const localText = editor.textContent || "";
+  const hadPending = hasPendingRemoteEdit();
+  pendingSends.clear();
+  remoteRev = currentRev || remoteRev;
+  applyRemotePayload(payload);
+  if (hadPending && localText !== syncedText) {
+    restoreLocalTextForRetry(localText);
+    forceNextFullSync = true;
+    queueImmediateRemoteSync();
+  }
 }
 
 function handleRemoteMessage(msg) {
@@ -1061,11 +1108,16 @@ function handleRemoteMessage(msg) {
   } else if (msg.type === "ack") {
     handleRemoteAck(msg);
   } else if (msg.type === "conflict") {
-    remoteRev = msg.current_rev || remoteRev;
-    applyRemotePayload(msg.payload);
+    recoverFromRemoteConflict(msg.payload, msg.current_rev);
   } else if (msg.type === "presence") {
     updateRemotePresence(msg.count || 1);
   } else if (msg.type === "error") {
+    if ((msg.code || "") === "apply_failed") {
+      recoverLocalTextAfterState = editor.textContent || "";
+      pendingSends.clear();
+      forceNextFullSync = true;
+      requestRemoteState();
+    }
     showRemoteError(msg.code || "error", msg.message || "");
   }
 }
@@ -1114,6 +1166,9 @@ function updateRemotePresence(count) {
 function connect() {
   wsProtocol = remoteEnabledNow() ? "remote" : "legacy";
   remoteRev = 0;
+  pendingSends.clear();
+  forceNextFullSync = false;
+  recoverLocalTextAfterState = null;
   let wsUrl = `ws://${location.host}/ws`;
   if (wsProtocol === "remote") {
     try {
@@ -1181,14 +1236,16 @@ function connect() {
 function sendSync() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   if (wsProtocol === "remote") {
+    if (hasPendingRemoteEdit()) return;
     const text = editor.textContent || "";
     const richContent = Boolean(editor.querySelector("img"));
-    const patch = richContent ? null : buildTextPatch(syncedText, text);
-    if (!richContent && !patch) return;
+    const shouldSendFull = richContent || forceNextFullSync;
+    const patch = shouldSendFull ? null : buildTextPatch(syncedText, text);
+    if (!shouldSendFull && !patch) return;
     const baseRev = remoteRev;
     syncSeq += 1;
     const clientTs = Date.now();
-    trackPendingSend(syncSeq, clientTs);
+    trackPendingSend(syncSeq, clientTs, text);
     if (patch) {
       ws.send(JSON.stringify({
         type: "edit.patch",
@@ -1214,8 +1271,7 @@ function sendSync() {
           : { kind: "text", text }
       }));
     }
-    syncedText = text;
-    remoteRev = baseRev + 1;
+    forceNextFullSync = false;
     return;
   }
   ws.send(JSON.stringify({ type: "content", data: editor.innerHTML }));

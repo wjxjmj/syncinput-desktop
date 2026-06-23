@@ -108,8 +108,10 @@ class MainActivity : Activity() {
     private var syncingFromRemote = false
     private var remoteRev = 0L
     private var syncSeq = 0L
-    private val pendingSends = linkedMapOf<Long, Long>()
+    private val pendingSends = linkedMapOf<Long, PendingSync>()
     private var lastAckRttMs: Long? = null
+    private var forceNextFullSync = false
+    private var recoverLocalTextAfterState: String? = null
     private var syncedEditorText = ""
     private var deviceId = ""
     private val sendSyncRunnable = Runnable { sendCurrentContent() }
@@ -657,6 +659,8 @@ class MainActivity : Activity() {
         syncProtocol = SyncProtocol.UNKNOWN
         remoteRev = 0L
         pendingSends.clear()
+        forceNextFullSync = false
+        recoverLocalTextAfterState = null
         syncedEditorText = editor.text?.toString().orEmpty()
         Log.i(
             TAG,
@@ -711,6 +715,8 @@ class MainActivity : Activity() {
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
         pendingSends.clear()
+        forceNextFullSync = false
+        recoverLocalTextAfterState = null
         syncSocket?.close(1000, "user disabled remote sync")
         syncSocket = null
     }
@@ -720,6 +726,8 @@ class MainActivity : Activity() {
         syncProtocol = SyncProtocol.UNKNOWN
         syncSocket = null
         pendingSends.clear()
+        forceNextFullSync = false
+        recoverLocalTextAfterState = null
         if (syncManuallyClosed || !remoteEnabled || serverUrl.isBlank()) return
         setStatusMessage("同步断开：$reason")
         mainHandler.removeCallbacks(reconnectRunnable)
@@ -771,6 +779,7 @@ class MainActivity : Activity() {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
                 applyRemotePayload(msg.optJSONObject("payload"))
+                retryRecoveredLocalTextIfNeeded()
                 setStatusMessage("同步状态已更新")
             }
             "remote.edit" -> {
@@ -794,9 +803,11 @@ class MainActivity : Activity() {
             }
             "conflict" -> {
                 syncProtocol = SyncProtocol.REMOTE
-                remoteRev = msg.optLong("current_rev", remoteRev)
-                applyRemotePayload(msg.optJSONObject("payload"))
-                setStatusMessage("同步冲突，已采用服务器状态")
+                recoverFromRemoteConflict(
+                    msg.optJSONObject("payload"),
+                    msg.optLong("current_rev", remoteRev)
+                )
+                setStatusMessage("同步冲突，已重发本地内容")
             }
             "presence" -> {
                 val count = msg.optInt("count", 1)
@@ -805,6 +816,12 @@ class MainActivity : Activity() {
             "pong" -> Unit
             "error" -> {
                 val code = msg.optString("code", "error")
+                if (code == "apply_failed") {
+                    recoverLocalTextAfterState = editor.text?.toString().orEmpty()
+                    pendingSends.clear()
+                    forceNextFullSync = true
+                    requestRemoteState()
+                }
                 val message = msg.optString("message", "同步错误")
                 setStatusMessage("$code: $message")
             }
@@ -863,12 +880,44 @@ class MainActivity : Activity() {
         return true
     }
 
+    private fun restoreLocalTextForRetry(text: String) {
+        if (!::editor.isInitialized) return
+        syncingFromRemote = true
+        editor.setText(text)
+        editor.setSelection(editor.text?.length ?: 0)
+        syncingFromRemote = false
+        lastEditorText = text.trim()
+    }
+
+    private fun retryRecoveredLocalTextIfNeeded() {
+        val localText = recoverLocalTextAfterState ?: return
+        recoverLocalTextAfterState = null
+        if (localText != syncedEditorText) {
+            restoreLocalTextForRetry(localText)
+            forceNextFullSync = true
+            mainHandler.post(sendSyncRunnable)
+        }
+    }
+
+    private fun recoverFromRemoteConflict(payload: JSONObject?, currentRev: Long) {
+        val localText = editor.text?.toString().orEmpty()
+        val hadPending = pendingSends.isNotEmpty()
+        pendingSends.clear()
+        remoteRev = currentRev
+        applyRemotePayload(payload)
+        if (hadPending && localText != syncedEditorText) {
+            restoreLocalTextForRetry(localText)
+            forceNextFullSync = true
+            mainHandler.post(sendSyncRunnable)
+        }
+    }
+
     private fun requestRemoteState() {
         syncSocket?.send(JSONObject().put("type", "state.get").toString())
     }
 
-    private fun trackPendingSend(seq: Long, clientTs: Long) {
-        pendingSends[seq] = clientTs
+    private fun trackPendingSend(seq: Long, clientTs: Long, text: String) {
+        pendingSends[seq] = PendingSync(clientTs, text)
         while (pendingSends.size > MAX_PENDING_SENDS) {
             val firstKey = pendingSends.keys.firstOrNull() ?: break
             pendingSends.remove(firstKey)
@@ -878,16 +927,23 @@ class MainActivity : Activity() {
     private fun handleRemoteAck(msg: JSONObject) {
         remoteRev = msg.optLong("rev", remoteRev)
         val seq = msg.optLong("seq", -1L)
+        val pending = pendingSends[seq]
         val sentAt = if (msg.has("client_ts") && !msg.isNull("client_ts")) {
             msg.optLong("client_ts", -1L)
         } else {
-            pendingSends[seq] ?: -1L
+            pending?.clientTs ?: -1L
         }
         if (sentAt > 0L) {
             lastAckRttMs = (System.currentTimeMillis() - sentAt).coerceAtLeast(0L)
             Log.d(TAG, "sync ack seq=$seq rev=$remoteRev rtt=${lastAckRttMs}ms")
         }
+        if (pending != null) {
+            syncedEditorText = pending.text
+        }
         pendingSends.remove(seq)
+        if (editor.text?.toString().orEmpty() != syncedEditorText) {
+            mainHandler.post(sendSyncRunnable)
+        }
     }
 
     private fun scheduleSyncSend() {
@@ -909,28 +965,36 @@ class MainActivity : Activity() {
     }
 
     private fun sendRemoteEdit(webSocket: WebSocket, text: String) {
-        val patch = buildTextPatch(syncedEditorText, text) ?: return
+        if (pendingSends.isNotEmpty()) return
+        val patch = if (forceNextFullSync) null else buildTextPatch(syncedEditorText, text)
+        if (!forceNextFullSync && patch == null) return
         val baseRev = remoteRev
         syncSeq += 1
         val clientTs = System.currentTimeMillis()
         val edit = JSONObject()
-            .put("type", "edit.patch")
+            .put("type", if (forceNextFullSync) "edit.full" else "edit.patch")
             .put("v", 1)
             .put("room_id", effectiveRoomId())
             .put("device_id", deviceId)
             .put("seq", syncSeq)
             .put("client_ts", clientTs)
             .put("base_rev", baseRev)
-            .put("patch", JSONObject()
+        if (forceNextFullSync) {
+            edit.put("payload", JSONObject()
+                .put("kind", "text")
+                .put("text", text)
+            )
+        } else if (patch != null) {
+            edit.put("patch", JSONObject()
                 .put("kind", "text")
                 .put("start", patch.start)
                 .put("end", patch.end)
                 .put("text", patch.text)
             )
+        }
         if (webSocket.send(edit.toString())) {
-            trackPendingSend(syncSeq, clientTs)
-            syncedEditorText = text
-            remoteRev = baseRev + 1
+            trackPendingSend(syncSeq, clientTs, text)
+            forceNextFullSync = false
         }
     }
 
@@ -2148,6 +2212,11 @@ class MainActivity : Activity() {
     private data class TextPatch(
         val start: Int,
         val end: Int,
+        val text: String
+    )
+
+    private data class PendingSync(
+        val clientTs: Long,
         val text: String
     )
 
