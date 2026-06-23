@@ -2,31 +2,36 @@
 
 use fs2::FileExt;
 use std::fmt::Write as _;
-use std::net::{TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket as StdUdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arboard::Clipboard;
 use axum::Router;
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::header;
+use axum::extract::{Json, State};
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse};
-use axum::routing::get;
+use axum::routing::{get, post};
 use qrcode::QrCode;
 use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use syncinput_transport::control::{
+    ControlMessage, DEFAULT_MAX_CONTROL_BYTES, NatProbeRequest, PeerPunch, TRANSPORT_VERSION,
+    UdpPeerEndpoint, decode_control, encode_control,
+};
 use tao::dpi::LogicalSize;
 use tao::event::Event;
 use tao::event::WindowEvent;
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon as TrayIcon, MouseButton, TrayIconBuilder, TrayIconEvent};
@@ -171,6 +176,13 @@ fn credential_seed() -> u64 {
     time ^ ((std::process::id() as u64) << 32)
 }
 
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn is_valid_sync_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -263,6 +275,14 @@ impl AppState {
     }
 }
 
+static UDP_TRANSPORT_MANAGER: OnceLock<Arc<UdpTransportManager>> = OnceLock::new();
+
+fn udp_transport_manager() -> Arc<UdpTransportManager> {
+    UDP_TRANSPORT_MANAGER
+        .get_or_init(|| Arc::new(UdpTransportManager::default()))
+        .clone()
+}
+
 async fn moon_handler() -> impl IntoResponse {
     let bytes =
         include_bytes!("../iconfinder-weather-weather-forecast-moon-night-sky-3859141_121229.png");
@@ -299,6 +319,279 @@ async fn index() -> impl IntoResponse {
             &serde_json::to_string(&config).unwrap(),
         );
     Html(html)
+}
+
+#[derive(Debug, Deserialize)]
+struct UdpProbeRequest {
+    server: String,
+    udp_port: u16,
+    room_id: String,
+    device_id: String,
+    client_id: u64,
+    transport_token: String,
+    #[serde(default)]
+    access_token: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct UdpProbeResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_addr: Option<String>,
+    #[serde(default)]
+    peers: Vec<UdpPeerEndpoint>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UdpPeerRequest {
+    peer: UdpPeerEndpoint,
+}
+
+#[derive(Debug, Serialize)]
+struct UdpPeerResponse {
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sent: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct UdpTransportManager {
+    session: Mutex<Option<Arc<UdpTransportSession>>>,
+    generation: AtomicU64,
+}
+
+struct UdpTransportSession {
+    generation: u64,
+    socket: Arc<tokio::net::UdpSocket>,
+    room_id: String,
+    device_id: String,
+    client_id: u64,
+}
+
+async fn udp_probe_handler(Json(req): Json<UdpProbeRequest>) -> impl IntoResponse {
+    match udp_transport_manager().probe(req).await {
+        Ok(response) => (StatusCode::OK, Json(response)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(UdpProbeResponse {
+                ok: false,
+                observed_addr: None,
+                peers: Vec::new(),
+                error: Some(err),
+            }),
+        ),
+    }
+}
+
+async fn udp_peer_handler(Json(req): Json<UdpPeerRequest>) -> impl IntoResponse {
+    match udp_transport_manager().punch_peer(req.peer).await {
+        Ok(sent) => (
+            StatusCode::OK,
+            Json(UdpPeerResponse {
+                ok: true,
+                sent: Some(sent),
+                error: None,
+            }),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(UdpPeerResponse {
+                ok: false,
+                sent: None,
+                error: Some(err),
+            }),
+        ),
+    }
+}
+
+impl UdpTransportManager {
+    async fn probe(self: Arc<Self>, req: UdpProbeRequest) -> Result<UdpProbeResponse, String> {
+        let target = resolve_udp_target(&req.server, req.udp_port)?;
+        let bind_addr = if target.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let socket = Arc::new(
+            tokio::net::UdpSocket::bind(bind_addr)
+                .await
+                .map_err(|err| err.to_string())?,
+        );
+
+        let room_id = req.room_id;
+        let device_id = req.device_id;
+        let client_id = req.client_id;
+        let message = ControlMessage::NatProbe(NatProbeRequest {
+            v: TRANSPORT_VERSION,
+            room_id: room_id.clone(),
+            device_id: device_id.clone(),
+            client_id,
+            transport_token: req.transport_token,
+            access_token: req
+                .access_token
+                .map(|token| token.trim().to_owned())
+                .filter(|token| !token.is_empty()),
+        });
+        let frame = encode_control(&message)?;
+        socket
+            .send_to(&frame, target)
+            .await
+            .map_err(|err| err.to_string())?;
+
+        let mut buf = vec![0_u8; DEFAULT_MAX_CONTROL_BYTES];
+        let (size, _source) = tokio::time::timeout(Duration::from_secs(4), socket.recv_from(&mut buf))
+            .await
+            .map_err(|_| "UDP probe timed out".to_owned())?
+            .map_err(|err| err.to_string())?;
+
+        match decode_control(&buf[..size], DEFAULT_MAX_CONTROL_BYTES)? {
+            ControlMessage::NatProbeOk(ok) => {
+                let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+                let session = Arc::new(UdpTransportSession {
+                    generation,
+                    socket,
+                    room_id,
+                    device_id,
+                    client_id,
+                });
+                self.install_session(session).await;
+                Ok(UdpProbeResponse {
+                    ok: true,
+                    observed_addr: Some(ok.observed_addr),
+                    peers: ok.peers,
+                    error: None,
+                })
+            }
+            ControlMessage::NatProbeError(err) => Err(format!("{}: {}", err.code, err.message)),
+            other => Err(format!("unexpected UDP probe response: {other:?}")),
+        }
+    }
+
+    async fn punch_peer(&self, peer: UdpPeerEndpoint) -> Result<usize, String> {
+        let target = peer
+            .public_addr
+            .parse::<SocketAddr>()
+            .map_err(|err| format!("bad peer UDP address: {err}"))?;
+        let session = self
+            .session
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "UDP probe session is not ready".to_owned())?;
+        let nonce = format!("{}-{}", session.client_id, unix_ms());
+        let message = ControlMessage::PeerPunch(PeerPunch {
+            v: TRANSPORT_VERSION,
+            room_id: session.room_id.clone(),
+            device_id: session.device_id.clone(),
+            client_id: session.client_id,
+            nonce,
+        });
+        let frame = encode_control(&message)?;
+        let mut sent = 0;
+        for _ in 0..8 {
+            session
+                .socket
+                .send_to(&frame, target)
+                .await
+                .map_err(|err| err.to_string())?;
+            sent += 1;
+            tokio::time::sleep(Duration::from_millis(35)).await;
+        }
+        Ok(sent)
+    }
+
+    async fn install_session(self: &Arc<Self>, session: Arc<UdpTransportSession>) {
+        *self.session.lock().await = Some(session.clone());
+        Self::spawn_listener(self.clone(), session);
+    }
+
+    fn spawn_listener(manager: Arc<Self>, session: Arc<UdpTransportSession>) {
+        tokio::spawn(async move {
+            let mut buf = vec![0_u8; DEFAULT_MAX_CONTROL_BYTES];
+            loop {
+                if manager.generation.load(Ordering::Relaxed) != session.generation {
+                    break;
+                }
+                let received =
+                    tokio::time::timeout(Duration::from_secs(30), session.socket.recv_from(&mut buf))
+                        .await;
+                let Ok(Ok((size, source))) = received else {
+                    continue;
+                };
+                let Ok(message) = decode_control(&buf[..size], DEFAULT_MAX_CONTROL_BYTES) else {
+                    continue;
+                };
+                match message {
+                    ControlMessage::PeerPunch(punch) => {
+                        if punch.room_id != session.room_id {
+                            continue;
+                        }
+                        let reply = ControlMessage::PeerPunchOk(PeerPunch {
+                            v: TRANSPORT_VERSION,
+                            room_id: session.room_id.clone(),
+                            device_id: session.device_id.clone(),
+                            client_id: session.client_id,
+                            nonce: punch.nonce,
+                        });
+                        if let Ok(frame) = encode_control(&reply) {
+                            let _ = session.socket.send_to(&frame, source).await;
+                        }
+                    }
+                    ControlMessage::PeerPunchOk(punch) => {
+                        if punch.room_id == session.room_id {
+                            eprintln!(
+                                "UDP peer punch ok from {} nonce={}",
+                                punch.device_id, punch.nonce
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
+fn resolve_udp_target(server: &str, udp_port: u16) -> Result<SocketAddr, String> {
+    if udp_port == 0 {
+        return Err("UDP port is missing".to_owned());
+    }
+    let mut value = server.trim();
+    if value.is_empty() {
+        return Err("remote server is empty".to_owned());
+    }
+    if let Some((_, rest)) = value.split_once("://") {
+        value = rest;
+    }
+    value = value.split(['/', '?', '#']).next().unwrap_or(value).trim();
+    if let Some((_, host)) = value.rsplit_once('@') {
+        value = host;
+    }
+
+    let host = if let Some(rest) = value.strip_prefix('[') {
+        rest.split_once(']')
+            .map(|(host, _)| host)
+            .ok_or_else(|| "bad IPv6 host".to_owned())?
+            .to_owned()
+    } else if let Some((host, _port)) = value.rsplit_once(':') {
+        if host.contains(':') {
+            value.to_owned()
+        } else {
+            host.to_owned()
+        }
+    } else {
+        value.to_owned()
+    };
+
+    (host.as_str(), udp_port)
+        .to_socket_addrs()
+        .map_err(|err| err.to_string())?
+        .next()
+        .ok_or_else(|| "remote UDP host did not resolve".to_owned())
 }
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -368,6 +661,8 @@ async fn run_server() {
         .route("/qr", get(qr_handler))
         .route("/moon.png", get(moon_handler))
         .route("/sun.png", get(sun_handler))
+        .route("/transport/udp-probe", post(udp_probe_handler))
+        .route("/transport/udp-peer", post(udp_peer_handler))
         .merge(
             Router::new()
                 .route("/ws", get(ws_handler))
@@ -389,7 +684,7 @@ fn wait_for_port() {
 }
 
 fn local_ip() -> String {
-    UdpSocket::bind("0.0.0.0:0")
+    StdUdpSocket::bind("0.0.0.0:0")
         .and_then(|s| {
             s.connect("8.8.8.8:80")?;
             s.local_addr().map(|a| a.ip().to_string())

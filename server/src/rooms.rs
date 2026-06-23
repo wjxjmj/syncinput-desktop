@@ -6,6 +6,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use syncinput_transport::control::UdpPeerEndpoint;
 use tokio::sync::{Mutex, RwLock, mpsc::UnboundedSender};
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
@@ -30,6 +31,8 @@ struct ClientSession {
     device_id: String,
     device_name: Option<String>,
     supports_patch: bool,
+    transport_token: String,
+    udp_endpoint: Option<UdpPeerEndpoint>,
     tx: UnboundedSender<OutboundMessage>,
 }
 
@@ -47,6 +50,7 @@ pub struct JoinSnapshot {
     pub rev: u64,
     pub payload: Value,
     pub peers: Vec<Peer>,
+    pub transport_token: String,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +103,7 @@ impl Rooms {
             .unwrap_or_else(|| StoredRoom::empty(room_id));
 
         let client_id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
+        let transport_token = Uuid::new_v4().to_string();
         let mut store_password_init = None;
         let snapshot = {
             let mut rooms = self.inner.write().await;
@@ -129,6 +134,8 @@ impl Rooms {
                 device_id: device_id.to_owned(),
                 device_name,
                 supports_patch,
+                transport_token: transport_token.clone(),
+                udp_endpoint: None,
                 tx,
             });
 
@@ -137,6 +144,7 @@ impl Rooms {
                 rev: room.rev,
                 payload: room.payload.clone(),
                 peers: peers(&room.clients),
+                transport_token,
             }
         };
 
@@ -375,6 +383,76 @@ impl Rooms {
             });
         }
         Ok(signal_ack(room_id, seq, delivered))
+    }
+
+    pub async fn register_udp_endpoint(
+        &self,
+        room_id: &str,
+        device_id: &str,
+        client_id: u64,
+        transport_token: &str,
+        public_addr: String,
+        seen_at_unix_ms: u64,
+    ) -> Result<Vec<UdpPeerEndpoint>> {
+        validate_id("room_id", room_id).map_err(anyhow::Error::msg)?;
+        validate_id("device_id", device_id).map_err(anyhow::Error::msg)?;
+
+        let (endpoint, peers, recipients) = {
+            let mut rooms = self.inner.write().await;
+            let room = rooms
+                .get_mut(room_id)
+                .ok_or_else(|| anyhow!("room is not active"))?;
+
+            let session = room
+                .clients
+                .iter_mut()
+                .find(|client| client.client_id == client_id && client.device_id == device_id)
+                .ok_or_else(|| anyhow!("client session is not active"))?;
+
+            if session.transport_token != transport_token {
+                return Err(anyhow!("invalid transport token"));
+            }
+
+            let endpoint = UdpPeerEndpoint {
+                device_id: session.device_id.clone(),
+                device_name: session.device_name.clone(),
+                public_addr,
+                seen_at_unix_ms,
+            };
+            session.udp_endpoint = Some(endpoint.clone());
+
+            let peers = room
+                .clients
+                .iter()
+                .filter(|client| client.client_id != client_id)
+                .filter_map(|client| client.udp_endpoint.clone())
+                .collect::<Vec<_>>();
+            let recipients = room
+                .clients
+                .iter()
+                .filter(|client| client.client_id != client_id)
+                .map(|client| client.tx.clone())
+                .collect::<Vec<_>>();
+            (endpoint, peers, recipients)
+        };
+
+        let message = peer_signal(
+            room_id,
+            device_id,
+            None,
+            json!({
+                "kind": "udp.endpoint",
+                "peer": endpoint
+            }),
+        );
+        for tx in recipients {
+            let _ = tx.send(OutboundMessage {
+                value: message.clone(),
+                compressible: false,
+            });
+        }
+
+        Ok(peers)
     }
 
     async fn schedule_save(&self, store: StoredRoom) {

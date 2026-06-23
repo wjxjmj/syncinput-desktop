@@ -376,6 +376,7 @@ let p2pSignalSeq = 0;
 let p2pPingSeq = 0;
 let pendingIceCandidates = [];
 let seenRemoteEdits = new Set();
+let lastNativeUdpProbeKey = "";
 let deviceId = localStorage.getItem("deviceId");
 if (!deviceId) {
   const randomId = globalThis.crypto && globalThis.crypto.randomUUID
@@ -1104,6 +1105,7 @@ function handleRemoteMessage(msg) {
   if (msg.type === "server.hello") {
     remoteRev = msg.rev || 0;
     updateRemotePresence(Array.isArray(msg.peers) ? msg.peers.length : 1);
+    maybeStartNativeUdpProbe(msg);
     maybeStartP2P(msg.peers);
   } else if (msg.type === "state") {
     remoteRev = msg.rev || remoteRev;
@@ -1176,6 +1178,69 @@ function updateRemotePresence(count) {
       copyStatus.textContent = noPhoneMsgs[0];
       startNoPhoneCycle();
     }
+  }
+}
+
+async function maybeStartNativeUdpProbe(hello) {
+  if (wsProtocol !== "remote") return;
+  const udp = hello && hello.transport && hello.transport.udp;
+  if (!udp || !udp.enabled || !udp.token || !udp.port || !hello.client_id) return;
+  const key = `${hello.client_id}:${udp.token}:${setRemoteServer.value.trim()}:${udp.port}`;
+  if (key === lastNativeUdpProbeKey) return;
+  lastNativeUdpProbeKey = key;
+
+  const body = {
+    server: setRemoteServer.value.trim(),
+    udp_port: udp.port,
+    room_id: remoteRoomId(),
+    device_id: deviceId,
+    client_id: hello.client_id,
+    transport_token: udp.token
+  };
+  const token = setRemoteToken.value.trim();
+  if (token) body.access_token = token;
+
+  try {
+    const resp = await fetch("/transport/udp-probe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      console.warn("[udp] probe failed", data.error || resp.status);
+      return;
+    }
+    console.debug("[udp] probe ok", data.observed_addr, data.peers || []);
+    handleNativeUdpPeers(data.peers || []);
+  } catch (err) {
+    console.warn("[udp] probe request failed", err);
+  }
+}
+
+function handleNativeUdpPeers(peers) {
+  for (const peer of peers || []) {
+    if (!peer || peer.device_id === deviceId) continue;
+    console.debug("[udp] peer endpoint", peer.device_id, peer.public_addr);
+    startNativeUdpPunch(peer);
+  }
+}
+
+async function startNativeUdpPunch(peer) {
+  try {
+    const resp = await fetch("/transport/udp-peer", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ peer })
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) {
+      console.warn("[udp] peer punch failed", peer && peer.device_id, data.error || resp.status);
+      return;
+    }
+    console.debug("[udp] peer punch sent", peer.device_id, data.sent);
+  } catch (err) {
+    console.warn("[udp] peer punch request failed", err);
   }
 }
 
@@ -1337,6 +1402,10 @@ async function handlePeerSignal(msg) {
   const from = msg.from;
   const payload = msg.payload || {};
   if (!from || from === deviceId) return;
+  if (payload.kind === "udp.endpoint") {
+    handleNativeUdpPeers([payload.peer]);
+    return;
+  }
   if (!peerConnection || peerTargetId !== from) {
     createPeerConnection(from, false);
   }
@@ -1379,6 +1448,7 @@ function connect() {
   forceNextFullSync = false;
   recoverLocalTextAfterState = null;
   seenRemoteEdits.clear();
+  lastNativeUdpProbeKey = "";
   resetP2P();
   let wsUrl = `ws://${location.host}/ws`;
   if (wsProtocol === "remote") {

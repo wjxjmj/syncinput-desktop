@@ -60,6 +60,9 @@ import org.webrtc.RtpReceiver
 import org.webrtc.SessionDescription
 import org.webrtc.SdpObserver
 import java.util.UUID
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
@@ -133,6 +136,11 @@ class MainActivity : Activity() {
     private var p2pReady = false
     private var p2pSignalSeq = 0L
     private var p2pPingSeq = 0L
+    private var lastNativeUdpProbeKey = ""
+    @Volatile private var nativeUdpSocket: DatagramSocket? = null
+    @Volatile private var nativeUdpSessionKey = ""
+    @Volatile private var nativeUdpClientId = 0L
+    private val nativeUdpLock = Any()
     private val pendingIceCandidates = mutableListOf<IceCandidate>()
     private val seenRemoteEdits = linkedSetOf<String>()
     private val sendSyncRunnable = Runnable { sendCurrentContent() }
@@ -684,6 +692,8 @@ class MainActivity : Activity() {
         recoverLocalTextAfterState = null
         seenRemoteEdits.clear()
         resetP2P()
+        closeNativeUdpSocket()
+        lastNativeUdpProbeKey = ""
         syncedEditorText = editor.text?.toString().orEmpty()
         Log.i(
             TAG,
@@ -742,6 +752,8 @@ class MainActivity : Activity() {
         recoverLocalTextAfterState = null
         seenRemoteEdits.clear()
         resetP2P()
+        closeNativeUdpSocket()
+        lastNativeUdpProbeKey = ""
         syncSocket?.close(1000, "user disabled remote sync")
         syncSocket = null
     }
@@ -773,6 +785,7 @@ class MainActivity : Activity() {
                 .put("compression", org.json.JSONArray().put("none"))
                 .put("patch", true)
                 .put("assets", false)
+                .put("p2p", ANDROID_NATIVE_P2P_ENABLED)
             )
         if (connectRoomPassword.isNotBlank()) {
             hello.put("room_password", connectRoomPassword)
@@ -784,7 +797,273 @@ class MainActivity : Activity() {
         webSocket.send(hello.toString())
     }
 
+    private fun maybeStartNativeUdpProbe(msg: JSONObject) {
+        val transport = msg.optJSONObject("transport")
+        val udp = transport?.optJSONObject("udp") ?: return
+        if (!udp.optBoolean("enabled", false)) return
+        val transportToken = udp.optString("token").takeIf { it.isNotBlank() } ?: return
+        val clientId = msg.optLong("client_id", -1L)
+        if (clientId < 0L) return
+        nativeUdpClientId = clientId
+        val roomId = msg.optString("room_id", effectiveRoomId()).takeIf { it.isNotBlank() } ?: return
+        val udpPort = udp.optInt("port", -1)
+        val target = resolveUdpTarget(udpPort) ?: run {
+            Log.w(TAG, "udp probe skipped: invalid serverUrl=$serverUrl udpPort=$udpPort")
+            return
+        }
+        val probeKey = "$roomId:$clientId:${target.hostString}:${target.port}:$transportToken"
+        if (probeKey == lastNativeUdpProbeKey) return
+        lastNativeUdpProbeKey = probeKey
+
+        val request = JSONObject()
+            .put("type", "nat.probe")
+            .put("v", 1)
+            .put("room_id", roomId)
+            .put("device_id", deviceId)
+            .put("client_id", clientId)
+            .put("transport_token", transportToken)
+        if (accessToken.isNotBlank()) {
+            request.put("access_token", accessToken)
+        }
+
+        Thread {
+            runUdpProbe(probeKey, target, request)
+        }.apply {
+            name = "SyncInputUdpProbe"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun resolveUdpTarget(udpPort: Int): InetSocketAddress? {
+        val uri = Uri.parse(serverUrl)
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        val port = when {
+            udpPort > 0 -> udpPort
+            uri.port > 0 -> uri.port
+            uri.scheme.equals("https", ignoreCase = true) || uri.scheme.equals("wss", ignoreCase = true) -> 443
+            uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("ws", ignoreCase = true) || uri.scheme.isNullOrBlank() -> 80
+            else -> return null
+        }
+        return InetSocketAddress(host, port)
+    }
+
+    private fun runUdpProbe(probeKey: String, target: InetSocketAddress, request: JSONObject) {
+        val frame = encodeUdpControl(request)
+        val buffer = ByteArray(UDP_CONTROL_MAX_BYTES)
+        var socket: DatagramSocket? = null
+        try {
+            socket = DatagramSocket()
+            socket.soTimeout = UDP_PROBE_TIMEOUT_MS
+            val packet = DatagramPacket(frame, frame.size, target)
+            socket.send(packet)
+            val response = DatagramPacket(buffer, buffer.size)
+            socket.receive(response)
+            val decoded = decodeUdpControl(response.data, response.length)
+            if (decoded == null) {
+                Log.w(TAG, "udp probe response ignored: bad control frame")
+                return
+            }
+            if (decoded.optString("type") == "nat.probe.ok") {
+                val keepSocket = socket
+                socket = null
+                installNativeUdpSocket(probeKey, keepSocket)
+            }
+            runOnUiThread { handleNativeUdpProbeResponse(decoded) }
+        } catch (err: Exception) {
+            Log.w(TAG, "udp probe failed target=$target", err)
+        } finally {
+            socket?.close()
+        }
+    }
+
+    private fun installNativeUdpSocket(sessionKey: String, socket: DatagramSocket) {
+        synchronized(nativeUdpLock) {
+            if (nativeUdpSessionKey == sessionKey && nativeUdpSocket === socket) return
+            nativeUdpSocket?.close()
+            nativeUdpSessionKey = sessionKey
+            nativeUdpSocket = socket
+        }
+        Thread {
+            listenNativeUdp(sessionKey, socket)
+        }.apply {
+            name = "SyncInputUdpListen"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun closeNativeUdpSocket() {
+        synchronized(nativeUdpLock) {
+            nativeUdpSessionKey = ""
+            nativeUdpClientId = 0L
+            nativeUdpSocket?.close()
+            nativeUdpSocket = null
+        }
+    }
+
+    private fun listenNativeUdp(sessionKey: String, socket: DatagramSocket) {
+        val buffer = ByteArray(UDP_CONTROL_MAX_BYTES)
+        socket.soTimeout = UDP_LISTEN_TIMEOUT_MS
+        while (!socket.isClosed && nativeUdpSessionKey == sessionKey) {
+            try {
+                val packet = DatagramPacket(buffer, buffer.size)
+                socket.receive(packet)
+                val msg = decodeUdpControl(packet.data, packet.length) ?: continue
+                handleNativeUdpControl(sessionKey, socket, msg, InetSocketAddress(packet.address, packet.port))
+            } catch (_: java.net.SocketTimeoutException) {
+                continue
+            } catch (err: Exception) {
+                if (!socket.isClosed) Log.w(TAG, "udp listen failed", err)
+                break
+            }
+        }
+    }
+
+    private fun handleNativeUdpControl(
+        sessionKey: String,
+        socket: DatagramSocket,
+        msg: JSONObject,
+        source: InetSocketAddress
+    ) {
+        try {
+            when (msg.optString("type")) {
+                "peer.punch" -> {
+                    val reply = JSONObject()
+                        .put("type", "peer.punch.ok")
+                        .put("v", 1)
+                        .put("room_id", effectiveRoomId())
+                        .put("device_id", deviceId)
+                        .put("client_id", nativeUdpClientId)
+                        .put("nonce", msg.optString("nonce"))
+                    sendNativeUdpControl(sessionKey, socket, source, reply)
+                    Log.i(TAG, "udp peer punch from=${msg.optString("device_id")} addr=$source")
+                }
+                "peer.punch.ok" -> {
+                    Log.i(TAG, "udp peer punch ok from=${msg.optString("device_id")} nonce=${msg.optString("nonce")}")
+                }
+            }
+        } catch (err: Exception) {
+            Log.w(TAG, "udp control handling failed", err)
+        }
+    }
+
+    private fun sendNativeUdpControl(
+        sessionKey: String,
+        socket: DatagramSocket,
+        target: InetSocketAddress,
+        message: JSONObject
+    ) {
+        if (nativeUdpSessionKey != sessionKey || socket.isClosed) return
+        val frame = encodeUdpControl(message)
+        socket.send(DatagramPacket(frame, frame.size, target))
+    }
+
+    private fun encodeUdpControl(message: JSONObject): ByteArray {
+        val payload = message.toString().toByteArray(StandardCharsets.UTF_8)
+        val frame = ByteArray(UDP_CONTROL_MAGIC.size + payload.size)
+        System.arraycopy(UDP_CONTROL_MAGIC, 0, frame, 0, UDP_CONTROL_MAGIC.size)
+        System.arraycopy(payload, 0, frame, UDP_CONTROL_MAGIC.size, payload.size)
+        return frame
+    }
+
+    private fun decodeUdpControl(data: ByteArray, length: Int): JSONObject? {
+        if (length <= UDP_CONTROL_MAGIC.size || length > UDP_CONTROL_MAX_BYTES) return null
+        for (index in UDP_CONTROL_MAGIC.indices) {
+            if (data[index] != UDP_CONTROL_MAGIC[index]) return null
+        }
+        return try {
+            JSONObject(String(data, UDP_CONTROL_MAGIC.size, length - UDP_CONTROL_MAGIC.size, StandardCharsets.UTF_8))
+        } catch (err: JSONException) {
+            Log.w(TAG, "bad udp control json", err)
+            null
+        }
+    }
+
+    private fun handleNativeUdpProbeResponse(msg: JSONObject) {
+        when (msg.optString("type")) {
+            "nat.probe.ok" -> {
+                val observed = msg.optString("observed_addr")
+                Log.i(TAG, "udp probe ok observed=$observed")
+                handleNativeUdpPeers(msg.optJSONArray("peers"))
+            }
+            "nat.probe.error" -> {
+                Log.w(TAG, "udp probe error ${msg.optString("code")}: ${msg.optString("message")}")
+            }
+            else -> Log.d(TAG, "ignored udp control ${msg.optString("type")}")
+        }
+    }
+
+    private fun handleNativeUdpPeers(peers: JSONArray?) {
+        if (peers == null) return
+        var count = 0
+        for (index in 0 until peers.length()) {
+            val peer = peers.optJSONObject(index) ?: continue
+            val peerDeviceId = peer.optString("device_id")
+            val publicAddr = peer.optString("public_addr")
+            if (peerDeviceId.isBlank() || peerDeviceId == deviceId || publicAddr.isBlank()) continue
+            count += 1
+            Log.i(TAG, "udp peer candidate device=$peerDeviceId addr=$publicAddr")
+            startNativeUdpPunch(peer)
+        }
+        if (count > 0) {
+            Log.i(TAG, "udp peer candidates updated count=$count")
+        }
+    }
+
+    private fun startNativeUdpPunch(peer: JSONObject) {
+        val sessionKey = nativeUdpSessionKey.takeIf { it.isNotBlank() } ?: return
+        val socket = nativeUdpSocket?.takeIf { !it.isClosed } ?: return
+        val target = parseUdpEndpoint(peer.optString("public_addr")) ?: return
+        val nonce = "${nativeUdpClientId}-${System.currentTimeMillis()}"
+        val message = JSONObject()
+            .put("type", "peer.punch")
+            .put("v", 1)
+            .put("room_id", effectiveRoomId())
+            .put("device_id", deviceId)
+            .put("client_id", nativeUdpClientId)
+            .put("nonce", nonce)
+        Thread {
+            try {
+                repeat(8) {
+                    sendNativeUdpControl(sessionKey, socket, target, message)
+                    Thread.sleep(35L)
+                }
+                Log.i(TAG, "udp peer punch sent device=${peer.optString("device_id")} addr=$target")
+            } catch (err: Exception) {
+                Log.w(TAG, "udp peer punch failed", err)
+            }
+        }.apply {
+            name = "SyncInputUdpPunch"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun parseUdpEndpoint(value: String): InetSocketAddress? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            if (trimmed.startsWith("[")) {
+                val end = trimmed.indexOf(']')
+                if (end <= 1 || end + 2 > trimmed.length || trimmed[end + 1] != ':') return null
+                val host = trimmed.substring(1, end)
+                val port = trimmed.substring(end + 2).toInt()
+                InetSocketAddress(host, port)
+            } else {
+                val split = trimmed.lastIndexOf(':')
+                if (split <= 0 || split >= trimmed.lastIndex) return null
+                val host = trimmed.substring(0, split)
+                val port = trimmed.substring(split + 1).toInt()
+                InetSocketAddress(host, port)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun ensurePeerFactory(): PeerConnectionFactory {
+        check(ANDROID_NATIVE_P2P_ENABLED) { "Android native WebRTC is disabled" }
         peerConnectionFactory?.let { return it }
         val options = PeerConnectionFactory.InitializationOptions.builder(this)
             .createInitializationOptions()
@@ -805,6 +1084,11 @@ class MainActivity : Activity() {
     }
 
     private fun maybeStartP2P(peers: JSONArray?) {
+        if (!ANDROID_NATIVE_P2P_ENABLED) {
+            peerTargetId = null
+            resetP2P()
+            return
+        }
         if (syncProtocol != SyncProtocol.REMOTE) return
         val target = choosePeer(peers)
         if (target == null) {
@@ -832,6 +1116,7 @@ class MainActivity : Activity() {
     }
 
     private fun createPeerConnection(target: String, initiator: Boolean) {
+        if (!ANDROID_NATIVE_P2P_ENABLED) return
         resetP2P()
         peerTargetId = target
         val config = PeerConnection.RTCConfiguration(
@@ -924,6 +1209,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendPeerSignal(payload: JSONObject, to: String? = peerTargetId) {
+        if (!ANDROID_NATIVE_P2P_ENABLED) return
         val target = to ?: return
         val webSocket = syncSocket ?: return
         p2pSignalSeq += 1
@@ -940,6 +1226,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendPeerData(value: JSONObject): Boolean {
+        if (!ANDROID_NATIVE_P2P_ENABLED) return false
         val channel = peerDataChannel ?: return false
         if (channel.state() != DataChannel.State.OPEN) return false
         val bytes = value.toString().toByteArray(StandardCharsets.UTF_8)
@@ -947,11 +1234,13 @@ class MainActivity : Activity() {
     }
 
     private fun sendP2PEdit(value: JSONObject): Boolean {
+        if (!ANDROID_NATIVE_P2P_ENABLED) return false
         if (!p2pReady) return false
         return sendPeerData(value)
     }
 
     private fun handlePeerData(msg: JSONObject) {
+        if (!ANDROID_NATIVE_P2P_ENABLED) return
         if (msg.optString("device_id") == deviceId) return
         when (msg.optString("type")) {
             "p2p.ping" -> sendPeerData(JSONObject()
@@ -978,6 +1267,12 @@ class MainActivity : Activity() {
         val from = msg.optString("from")
         if (from.isBlank() || from == deviceId) return
         val payload = msg.optJSONObject("payload") ?: return
+        if (payload.optString("kind") == "udp.endpoint") {
+            val peer = payload.optJSONObject("peer") ?: return
+            handleNativeUdpPeers(JSONArray().put(peer))
+            return
+        }
+        if (!ANDROID_NATIVE_P2P_ENABLED) return
         if (peerConnection == null || peerTargetId != from) {
             createPeerConnection(from, initiator = false)
         }
@@ -1061,6 +1356,7 @@ class MainActivity : Activity() {
             "server.hello" -> {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
+                maybeStartNativeUdpProbe(msg)
                 maybeStartP2P(msg.optJSONArray("peers"))
                 setStatusMessage("远程服务器已连接")
             }
@@ -2547,6 +2843,7 @@ class MainActivity : Activity() {
         const val FONT_MONO = "mono"
         const val DEFAULT_FONT_SIZE = 21f
         const val DEFAULT_ROOM_ID = "default"
+        const val ANDROID_NATIVE_P2P_ENABLED = false
         const val SYNC_DEBOUNCE_MS = 60L
         const val MAX_PENDING_SENDS = 64
         const val MAX_SEEN_REMOTE_EDITS = 256
@@ -2554,6 +2851,10 @@ class MainActivity : Activity() {
         const val PANEL_ANIM_MS = 360L
         const val MENU_ANIM_MS = 240L
         const val SECTION_ANIM_MS = 180L
+        const val UDP_CONTROL_MAX_BYTES = 16 * 1024
+        const val UDP_PROBE_TIMEOUT_MS = 4000
+        const val UDP_LISTEN_TIMEOUT_MS = 30000
+        val UDP_CONTROL_MAGIC = byteArrayOf(0x53, 0x49, 0x55, 0x44, 0x50, 0x31, 0x00, 0x00)
         val SUPPORTED_SCHEMES = setOf("http", "https", "ws", "wss")
         val NO_SERVER_MSGS = arrayOf(
             "点左上角扫一扫，扫 Win 客户端二维码即可连接",

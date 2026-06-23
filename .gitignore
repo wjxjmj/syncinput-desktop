@@ -1,5 +1,6 @@
 /target
 /server/target
+/transport/target
 /server/data
 /server/*.env
 /server/tools/__pycache__

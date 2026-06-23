@@ -2714,11 +2714,20 @@ dependencies = [
  "qrcode",
  "serde",
  "serde_json",
+ "syncinput-transport",
  "tao",
  "tokio",
  "tray-icon",
  "winresource",
  "wry",
+]
+
+[[package]]
+name = "syncinput-transport"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

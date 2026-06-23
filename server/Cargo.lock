@@ -731,11 +731,20 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "syncinput-transport",
  "tokio",
  "tracing",
  "tracing-subscriber",
  "uuid",
  "zstd",
+]
+
+[[package]]
+name = "syncinput-transport"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -131,6 +131,13 @@ pub struct ServerLimits {
     pub compression_min_bytes: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct ServerTransport {
+    pub udp_enabled: bool,
+    pub udp_port: Option<u16>,
+    pub transport_token: String,
+}
+
 pub fn default_payload() -> Value {
     serde_json::from_str(DEFAULT_PAYLOAD).expect("default payload is valid json")
 }
@@ -142,6 +149,7 @@ pub fn server_hello(
     rev: u64,
     peers: Vec<Peer>,
     limits: &ServerLimits,
+    transport: Option<ServerTransport>,
 ) -> Value {
     json!({
         "v": PROTOCOL_VERSION,
@@ -159,7 +167,15 @@ pub fn server_hello(
             "max_message_bytes": limits.max_message_bytes,
             "max_document_bytes": limits.max_document_bytes,
             "max_asset_bytes": limits.max_asset_bytes
-        }
+        },
+        "transport": transport.map(|transport| json!({
+            "udp": {
+                "enabled": transport.udp_enabled,
+                "port": transport.udp_port,
+                "token": transport.transport_token
+            },
+            "kcp": true
+        }))
     })
 }
 

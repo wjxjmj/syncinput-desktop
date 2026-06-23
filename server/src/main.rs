@@ -3,11 +3,12 @@ mod codec;
 mod protocol;
 mod rooms;
 mod storage;
+mod udp;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use assets::{AssetInitRequest, AssetStore};
@@ -19,7 +20,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use protocol::{
-    ClientHello, ClientMessage, ServerLimits, error, pong, server_hello, state as state_message,
+    ClientHello, ClientMessage, ServerLimits, ServerTransport, error, pong, server_hello,
+    state as state_message,
 };
 use rooms::{ApplyResult, OutboundMessage, Rooms};
 use serde_json::json;
@@ -30,6 +32,7 @@ use tracing::{error as log_error, info, warn};
 #[derive(Debug, Clone)]
 struct Config {
     bind: SocketAddr,
+    udp_bind: Option<SocketAddr>,
     token: Option<String>,
     data_dir: PathBuf,
     max_message_bytes: usize,
@@ -44,12 +47,14 @@ impl Config {
         let bind = env_or("SYNCINPUT_BIND", "0.0.0.0:8787")
             .parse()
             .context("parse SYNCINPUT_BIND")?;
+        let udp_bind = parse_udp_bind(bind)?;
         let token = std::env::var("SYNCINPUT_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty());
         let data_dir = PathBuf::from(env_or("SYNCINPUT_DATA_DIR", "./data"));
         Ok(Self {
             bind,
+            udp_bind,
             token,
             data_dir,
             max_message_bytes: parse_env("SYNCINPUT_MAX_MESSAGE_BYTES", 2 * 1024 * 1024)?,
@@ -111,6 +116,18 @@ async fn main() -> Result<()> {
         assets,
     };
 
+    if let Some(udp_bind) = config.udp_bind {
+        let rooms = Arc::clone(&app_state.rooms);
+        let udp_config = Arc::clone(&config);
+        tokio::spawn(async move {
+            if let Err(err) = udp::run_udp_probe_server(udp_bind, rooms, udp_config).await {
+                log_error!("UDP transport probe server stopped: {err:#}");
+            }
+        });
+    } else {
+        info!("syncinput-server UDP transport probe is disabled");
+    }
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/ws", get(ws_handler))
@@ -137,7 +154,8 @@ async fn health(State(app): State<AppState>) -> impl IntoResponse {
         "service": "syncinput-server",
         "version": env!("CARGO_PKG_VERSION"),
         "server_id": app.rooms.server_id(),
-        "auth": app.config.token.is_some()
+        "auth": app.config.token.is_some(),
+        "udp": app.config.udp_bind.map(|addr| addr.to_string())
     }))
 }
 
@@ -213,6 +231,11 @@ async fn handle_socket(mut socket: WebSocket, app: AppState) {
         joined.rev,
         joined.peers,
         &app.config.limits(),
+        app.config.udp_bind.map(|addr| ServerTransport {
+            udp_enabled: true,
+            udp_port: Some(addr.port()),
+            transport_token: joined.transport_token.clone(),
+        }),
     );
     if send_direct(
         &mut socket,
@@ -686,4 +709,30 @@ where
         Ok(value) => value.parse().with_context(|| format!("parse {name}")),
         Err(_) => Ok(default),
     }
+}
+
+fn parse_udp_bind(tcp_bind: SocketAddr) -> Result<Option<SocketAddr>> {
+    let Some(value) = std::env::var("SYNCINPUT_UDP_BIND")
+        .ok()
+        .map(|value| value.trim().to_owned())
+    else {
+        return Ok(Some(tcp_bind));
+    };
+
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("off")
+        || value.eq_ignore_ascii_case("false")
+        || value.eq_ignore_ascii_case("disabled")
+    {
+        return Ok(None);
+    }
+
+    value.parse().map(Some).context("parse SYNCINPUT_UDP_BIND")
+}
+
+pub(crate) fn unix_ms_u64() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }
