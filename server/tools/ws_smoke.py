@@ -172,6 +172,22 @@ def main():
         assert state_b["rev"] == 0, state_b
 
         a.send_json({
+            "type": "peer.signal",
+            "v": 1,
+            "room_id": args.room,
+            "device_id": "smoke_a",
+            "seq": 100,
+            "to": "smoke_b",
+            "payload": {"kind": "offer", "sdp": "test-offer"},
+        })
+        signal_ack = recv_until(a, "signal.ack")
+        signal = recv_until(b, "peer.signal")
+        assert signal_ack["delivered"] == 1, signal_ack
+        assert signal["from"] == "smoke_a", signal
+        assert signal["to"] == "smoke_b", signal
+        assert signal["payload"]["sdp"] == "test-offer", signal
+
+        a.send_json({
             "type": "edit.full",
             "v": 1,
             "room_id": args.room,

@@ -472,6 +472,61 @@ async fn handle_client_message(
                 }
             }
         }
+        ClientMessage::PeerSignal(signal) => {
+            if signal
+                .room_id
+                .as_deref()
+                .is_some_and(|signal_room| signal_room != room_id)
+                || signal
+                    .device_id
+                    .as_deref()
+                    .is_some_and(|signal_device| signal_device != device_id)
+            {
+                send_direct(
+                    socket,
+                    error(
+                        "bad_message",
+                        "room_id or device_id does not match this session",
+                    ),
+                    supports_zstd,
+                    false,
+                    &app.config,
+                )
+                .await
+                .map_err(|_| ())?;
+                return Ok(());
+            }
+
+            match app
+                .rooms
+                .send_signal(
+                    room_id,
+                    client_id,
+                    device_id,
+                    signal.seq,
+                    signal.to.as_deref(),
+                    signal.payload,
+                )
+                .await
+            {
+                Ok(ack) => {
+                    send_direct(socket, ack, supports_zstd, false, &app.config)
+                        .await
+                        .map_err(|_| ())?;
+                }
+                Err(err) => {
+                    send_direct(
+                        socket,
+                        error("signal_failed", err.to_string()),
+                        supports_zstd,
+                        false,
+                        &app.config,
+                    )
+                    .await
+                    .map_err(|_| ())?;
+                }
+            }
+        }
         ClientMessage::StateGet { .. } => match app.rooms.state(room_id).await {
             Ok((rev, payload)) => {
                 send_direct(

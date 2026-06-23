@@ -79,6 +79,21 @@ pub struct EditPatch {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerSignal {
+    #[serde(default = "default_version")]
+    pub v: u16,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub to: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ClientMessage {
     #[serde(rename = "client.hello")]
@@ -87,6 +102,8 @@ pub enum ClientMessage {
     EditFull(EditFull),
     #[serde(rename = "edit.patch")]
     EditPatch(EditPatch),
+    #[serde(rename = "peer.signal")]
+    PeerSignal(PeerSignal),
     #[serde(rename = "state.get")]
     StateGet {
         #[serde(default)]
@@ -187,6 +204,33 @@ pub fn remote_patch(room_id: &str, device_id: &str, rev: u64, patch: ReplacePatc
         "device_id": device_id,
         "rev": rev,
         "patch": patch
+    })
+}
+
+pub fn peer_signal(
+    room_id: &str,
+    from_device_id: &str,
+    to_device_id: Option<&str>,
+    payload: Value,
+) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "peer.signal",
+        "room_id": room_id,
+        "from": from_device_id,
+        "to": to_device_id,
+        "payload": payload
+    })
+}
+
+pub fn signal_ack(room_id: &str, seq: Option<u64>, delivered: usize) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "signal.ack",
+        "room_id": room_id,
+        "seq": seq,
+        "delivered": delivered,
+        "server_ts": unix_ms()
     })
 }
 

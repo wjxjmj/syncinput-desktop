@@ -13,8 +13,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::protocol::{
-    Peer, ReplacePatch, ack, conflict, presence, remote_edit, remote_patch, serialized_size,
-    validate_id,
+    Peer, ReplacePatch, ack, conflict, peer_signal, presence, remote_edit, remote_patch,
+    serialized_size, signal_ack, validate_id,
 };
 use crate::storage::{Storage, StoredRoom, now_unix_ms};
 
@@ -330,6 +330,51 @@ impl Rooms {
         }
 
         Ok(result)
+    }
+
+    pub async fn send_signal(
+        &self,
+        room_id: &str,
+        source_client_id: u64,
+        source_device_id: &str,
+        seq: Option<u64>,
+        to_device_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Value> {
+        validate_id("room_id", room_id).map_err(anyhow::Error::msg)?;
+        validate_id("device_id", source_device_id).map_err(anyhow::Error::msg)?;
+        if let Some(to_device_id) = to_device_id {
+            validate_id("to", to_device_id).map_err(anyhow::Error::msg)?;
+        }
+
+        let (message, recipients) = {
+            let rooms = self.inner.read().await;
+            let room = rooms
+                .get(room_id)
+                .ok_or_else(|| anyhow!("room is not active"))?;
+            let recipients = room
+                .clients
+                .iter()
+                .filter(|client| client.client_id != source_client_id)
+                .filter(|client| {
+                    to_device_id
+                        .map(|target| client.device_id == target)
+                        .unwrap_or(true)
+                })
+                .map(|client| client.tx.clone())
+                .collect::<Vec<_>>();
+            let message = peer_signal(room_id, source_device_id, to_device_id, payload);
+            (message, recipients)
+        };
+
+        let delivered = recipients.len();
+        for tx in recipients {
+            let _ = tx.send(OutboundMessage {
+                value: message.clone(),
+                compressible: true,
+            });
+        }
+        Ok(signal_ack(room_id, seq, delivered))
     }
 
     async fn schedule_save(&self, store: StoredRoom) {
