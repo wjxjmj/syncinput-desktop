@@ -28,6 +28,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.CheckBox
@@ -91,6 +92,7 @@ class MainActivity : Activity() {
     private var editorFontSize = DEFAULT_FONT_SIZE
     private var editorFontFamily = FONT_DEFAULT
     private var panelAnimator: ValueAnimator? = null
+    private var panelCornerRadius = 0f
     private var lastEditorText = ""
     private val mainHandler = Handler(Looper.getMainLooper())
     private val syncClient by lazy {
@@ -155,6 +157,7 @@ class MainActivity : Activity() {
         header = buildHeader()
         welcome = buildWelcome()
         inputPanel = buildInputPanel()
+        panelCornerRadius = dp(30).toFloat()
 
         root.addView(header)
         root.addView(welcome)
@@ -1918,7 +1921,7 @@ class MainActivity : Activity() {
         prefs.edit().putBoolean(KEY_DARK_MODE, darkMode).apply()
         configureWindow(window)
         root.setBackgroundColor(pageColor())
-        inputPanel.background = panelBackground(if (expanded) 0f else dp(30).toFloat())
+        inputPanel.background = panelBackground(panelCornerRadius)
         dismissMenuPanel(animated = false)
         if (::themeButton.isInitialized) themeButton.setImageResource(themeIcon())
         editor.setTextColor(primaryTextColor())
@@ -1935,8 +1938,8 @@ class MainActivity : Activity() {
     private fun expandInput() {
         if (expanded || root.height == 0) return
         expanded = true
-        animatePanel(root.height, 0f)
-        showKeyboard()
+        inputPanel.bringToFront()
+        animatePanel(expanding = true)
     }
 
     private fun collapseInput() {
@@ -1944,26 +1947,61 @@ class MainActivity : Activity() {
         expanded = false
         editor.clearFocus()
         hideKeyboard()
-        animatePanel(collapsedHeight, dp(30).toFloat())
+        animatePanel(expanding = false)
     }
 
-    private fun animatePanel(targetHeight: Int, targetRadius: Float) {
+    private fun animatePanel(expanding: Boolean) {
         panelAnimator?.cancel()
         val params = inputPanel.layoutParams as FrameLayout.LayoutParams
         val startHeight = inputPanel.height.takeIf { it > 0 } ?: params.height
-        val startRadius = if (expanded) dp(30).toFloat() else 0f
+        val targetHeight = if (expanding) root.height else collapsedHeight
+        val startRadius = panelCornerRadius
+        val targetRadius = if (expanding) 0f else dp(30).toFloat()
+        val startWelcomeAlpha = welcome.alpha
+        val targetWelcomeAlpha = if (expanding) 0f else 1f
+        val startHeaderAlpha = header.alpha
+        val targetHeaderAlpha = if (expanding) 0f else 1f
+        val startWelcomeY = welcome.translationY
+        val targetWelcomeY = if (expanding) -dp(28).toFloat() else 0f
 
         panelAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 320
-            interpolator = DecelerateInterpolator(1.6f)
+            duration = PANEL_ANIM_MS
+            interpolator = PathInterpolator(0.2f, 0f, 0f, 1f)
             addUpdateListener { animator ->
                 val t = animator.animatedValue as Float
                 params.height = lerp(startHeight.toFloat(), targetHeight.toFloat(), t).toInt()
                 inputPanel.layoutParams = params
-                inputPanel.background = panelBackground(lerp(startRadius, targetRadius, t))
-                welcome.alpha = if (expanded) 1f - t else t
-                welcome.translationY = if (expanded) -dp(28) * t else -dp(28) * (1f - t)
-                header.alpha = if (expanded) 1f - t else t
+                panelCornerRadius = lerp(startRadius, targetRadius, t)
+                inputPanel.background = panelBackground(panelCornerRadius)
+                welcome.alpha = lerp(startWelcomeAlpha, targetWelcomeAlpha, t)
+                welcome.translationY = lerp(startWelcomeY, targetWelcomeY, t)
+                header.alpha = lerp(startHeaderAlpha, targetHeaderAlpha, t)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                private var cancelled = false
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (cancelled) return
+                    params.height = targetHeight
+                    inputPanel.layoutParams = params
+                    panelCornerRadius = targetRadius
+                    inputPanel.background = panelBackground(panelCornerRadius)
+                    welcome.alpha = targetWelcomeAlpha
+                    welcome.translationY = targetWelcomeY
+                    header.alpha = targetHeaderAlpha
+                    panelAnimator = null
+                    if (expanding && editor.hasFocus()) {
+                        editor.postDelayed({ showKeyboard() }, 40L)
+                    }
+                }
+
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                    panelAnimator = null
+                }
+            })
+            if (expanding && editor.hasFocus()) {
+                editor.postDelayed({ showKeyboard() }, 120L)
             }
             start()
         }
@@ -2141,6 +2179,7 @@ class MainActivity : Activity() {
         const val SYNC_DEBOUNCE_MS = 60L
         const val MAX_PENDING_SENDS = 64
         const val RECONNECT_DELAY_MS = 2000L
+        const val PANEL_ANIM_MS = 360L
         const val MENU_ANIM_MS = 240L
         const val SECTION_ANIM_MS = 180L
         val SUPPORTED_SCHEMES = setOf("http", "https", "ws", "wss")
