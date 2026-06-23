@@ -1,21 +1,23 @@
 #![windows_subsystem = "windows"]
 
 use fs2::FileExt;
+use std::fmt::Write as _;
 use std::net::{TcpStream, UdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use arboard::Clipboard;
+use axum::Router;
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::header;
 use axum::response::{Html, IntoResponse};
 use axum::routing::get;
-use axum::Router;
-use qrcode::render::svg;
 use qrcode::QrCode;
+use qrcode::render::svg;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tao::dpi::LogicalSize;
@@ -24,13 +26,13 @@ use tao::event::WindowEvent;
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::sync::RwLock;
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon as TrayIcon, MouseButton, TrayIconBuilder, TrayIconEvent};
-use arboard::Clipboard;
 
 #[derive(Serialize, Deserialize, Clone)]
+#[serde(default)]
 struct Config {
     theme: String,
     font_size: u32,
@@ -43,6 +45,11 @@ struct Config {
     close_to_tray: bool,
     accent: String,
     flash_duration: i32,
+    remote_enabled: bool,
+    remote_server: String,
+    remote_token: String,
+    sync_id: String,
+    sync_password: String,
 }
 
 impl Default for Config {
@@ -59,7 +66,51 @@ impl Default for Config {
             close_to_tray: true,
             accent: "#FA7F51".into(),
             flash_duration: 5,
+            remote_enabled: false,
+            remote_server: String::new(),
+            remote_token: String::new(),
+            sync_id: generate_sync_id(),
+            sync_password: generate_sync_password(),
         }
+    }
+}
+
+impl Config {
+    fn normalize(&mut self) -> bool {
+        let mut changed = false;
+        let sync_id = self.sync_id.trim().to_string();
+        if is_valid_sync_id(&sync_id) {
+            if sync_id != self.sync_id {
+                self.sync_id = sync_id;
+                changed = true;
+            }
+        } else {
+            self.sync_id = generate_sync_id();
+            changed = true;
+        }
+
+        let sync_password = self.sync_password.trim().to_string();
+        if sync_password.is_empty() {
+            self.sync_password = generate_sync_password();
+            changed = true;
+        } else if sync_password != self.sync_password {
+            self.sync_password = sync_password;
+            changed = true;
+        }
+
+        let remote_server = self.remote_server.trim().to_string();
+        if remote_server != self.remote_server {
+            self.remote_server = remote_server;
+            changed = true;
+        }
+
+        let remote_token = self.remote_token.trim().to_string();
+        if remote_token != self.remote_token {
+            self.remote_token = remote_token;
+            changed = true;
+        }
+
+        changed
     }
 }
 
@@ -75,17 +126,83 @@ fn config_path() -> PathBuf {
 fn load_config() -> Config {
     let path = config_path();
     if let Ok(data) = std::fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<Config>(&data) {
+        if let Ok(mut cfg) = serde_json::from_str::<Config>(&data) {
+            if cfg.normalize() {
+                save_config(&cfg);
+            }
             return cfg;
         }
     }
-    Config::default()
+    let mut cfg = Config::default();
+    cfg.normalize();
+    save_config(&cfg);
+    cfg
 }
 
 fn save_config(cfg: &Config) {
     if let Ok(data) = serde_json::to_string_pretty(cfg) {
         let _ = std::fs::write(config_path(), data);
     }
+}
+
+fn generate_sync_id() -> String {
+    let seed = credential_seed();
+    let value = (seed % 900_000_000) + 100_000_000;
+    format!("{value:09}")
+}
+
+fn generate_sync_password() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+    let mut seed = credential_seed();
+    let mut out = String::with_capacity(8);
+    for _ in 0..8 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let idx = (seed as usize) % ALPHABET.len();
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+fn credential_seed() -> u64 {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    time ^ ((std::process::id() as u64) << 32)
+}
+
+fn is_valid_sync_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            let _ = write!(&mut encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+fn remote_qr_url(cfg: &Config, remote_server: &str) -> String {
+    let mut url = format!(
+        "syncinput://connect?server={}&id={}&password={}",
+        percent_encode(remote_server),
+        percent_encode(&cfg.sync_id),
+        percent_encode(&cfg.sync_password)
+    );
+    if !cfg.remote_token.trim().is_empty() {
+        url.push_str("&token=");
+        url.push_str(&percent_encode(cfg.remote_token.trim()));
+    }
+    url
 }
 
 fn startup_lnk_path() -> PathBuf {
@@ -147,17 +264,25 @@ impl AppState {
 }
 
 async fn moon_handler() -> impl IntoResponse {
-    let bytes = include_bytes!("../iconfinder-weather-weather-forecast-moon-night-sky-3859141_121229.png");
+    let bytes =
+        include_bytes!("../iconfinder-weather-weather-forecast-moon-night-sky-3859141_121229.png");
     ([(header::CONTENT_TYPE, "image/png")], bytes.as_slice())
 }
 
 async fn sun_handler() -> impl IntoResponse {
-    let bytes = include_bytes!("../iconfinder-weather-weather-forecast-hot-sun-day-3859136_121222.png");
+    let bytes =
+        include_bytes!("../iconfinder-weather-weather-forecast-hot-sun-day-3859136_121222.png");
     ([(header::CONTENT_TYPE, "image/png")], bytes.as_slice())
 }
 
 async fn qr_handler() -> impl IntoResponse {
-    let url = format!("http://{}:5200", local_ip());
+    let cfg = load_config();
+    let remote = cfg.remote_server.trim();
+    let url = if cfg.remote_enabled && !remote.is_empty() {
+        remote_qr_url(&cfg, remote)
+    } else {
+        format!("http://{}:5200", local_ip())
+    };
     let code = QrCode::new(url.as_bytes()).unwrap();
     let svg = code.render::<svg::Color>().build();
     ([(header::CONTENT_TYPE, "image/svg+xml")], svg)
@@ -176,10 +301,7 @@ async fn index() -> impl IntoResponse {
     Html(html)
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 
@@ -350,90 +472,110 @@ fn main() {
     let _webview = wry::WebViewBuilder::new()
         .with_url("http://127.0.0.1:5200")
         .with_devtools(true)
-        .with_ipc_handler(move |req| {
-            match req.body().as_str() {
-                "pin" => {
-                    let was = p.fetch_xor(true, Ordering::Relaxed);
-                    w.set_always_on_top(!was);
-                }
-                "min" => w.set_minimized(true),
-                "max" => {
-                    let m = w.is_maximized();
-                    w.set_maximized(!m);
-                }
-                "close" => {
-                    if ctt.load(Ordering::Relaxed) {
-                        w.set_visible(false);
-                    } else {
-                        std::process::exit(0);
-                    }
-                }
-                s if s.starts_with("open:") => {
-                    let url = s.strip_prefix("open:").unwrap_or("");
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/c", "start", "", url])
-                        .creation_flags(0x08000000)
-                        .spawn();
-                }
-                s if s.starts_with("copy:") => {
-                    let text = s.strip_prefix("copy:").unwrap_or("");
-                    if let Ok(mut cb) = Clipboard::new() {
-                        let _ = cb.set_text(text);
-                    }
-                    *lc.lock().unwrap() = text.to_string();
-                    let cfg = load_config();
-                    if !w.is_visible() && cfg.flash_duration != 0 {
-                        *flash_deadline.lock().unwrap() = if cfg.flash_duration > 0 {
-                            Some(Instant::now() + Duration::from_secs(cfg.flash_duration as u64))
-                        } else {
-                            None
-                        };
-                        fa.store(true, Ordering::Relaxed);
-                    }
-                }
-                s if s.starts_with("resize,") => {
-                    if let Some(dims) = s.strip_prefix("resize,") {
-                        if let Some((ww, hh)) = dims.split_once('x') {
-                            if let (Ok(ww), Ok(hh)) = (ww.parse::<u32>(), hh.parse::<u32>()) {
-                                let _ = w.set_inner_size(LogicalSize::new(ww as f64, hh as f64));
-                            }
-                        }
-                    }
-                }
-                s if s.starts_with("cfg:") => {
-                    if let Some(kv) = s.strip_prefix("cfg:") {
-                        if let Some((k, v)) = kv.split_once(':') {
-                            let mut cfg = load_config();
-                            match k {
-                                "theme" => cfg.theme = v.to_string(),
-                                "fontSize" => {
-                                    if let Ok(n) = v.parse::<u32>() { cfg.font_size = n; }
-                                }
-                                "fontFamily" => cfg.font_family = v.to_string(),
-                                "autoCopy" => cfg.auto_copy = v == "true",
-                                "copyDelay" => {
-                                    if let Ok(n) = v.parse::<u32>() { cfg.copy_delay = n; }
-                                }
-                                "autoStart" => {
-                                    cfg.auto_start = v == "true";
-                                    set_auto_start(cfg.auto_start);
-                                }
-                                "closeToTray" => {
-                                    cfg.close_to_tray = v == "true";
-                                    ctt.store(cfg.close_to_tray, Ordering::Relaxed);
-                                }
-                                "accent" => cfg.accent = v.to_string(),
-                                "flashDuration" => {
-                                    if let Ok(n) = v.parse::<i32>() { cfg.flash_duration = n; }
-                                }
-                                _ => {}
-                            }
-                            save_config(&cfg);
-                        }
-                    }
-                }
-                _ => {}
+        .with_ipc_handler(move |req| match req.body().as_str() {
+            "pin" => {
+                let was = p.fetch_xor(true, Ordering::Relaxed);
+                w.set_always_on_top(!was);
             }
+            "min" => w.set_minimized(true),
+            "max" => {
+                let m = w.is_maximized();
+                w.set_maximized(!m);
+            }
+            "close" => {
+                if ctt.load(Ordering::Relaxed) {
+                    w.set_visible(false);
+                } else {
+                    std::process::exit(0);
+                }
+            }
+            s if s.starts_with("open:") => {
+                let url = s.strip_prefix("open:").unwrap_or("");
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "start", "", url])
+                    .creation_flags(0x08000000)
+                    .spawn();
+            }
+            s if s.starts_with("copy:") => {
+                let text = s.strip_prefix("copy:").unwrap_or("");
+                if let Ok(mut cb) = Clipboard::new() {
+                    let _ = cb.set_text(text);
+                }
+                *lc.lock().unwrap() = text.to_string();
+                let cfg = load_config();
+                if !w.is_visible() && cfg.flash_duration != 0 {
+                    *flash_deadline.lock().unwrap() = if cfg.flash_duration > 0 {
+                        Some(Instant::now() + Duration::from_secs(cfg.flash_duration as u64))
+                    } else {
+                        None
+                    };
+                    fa.store(true, Ordering::Relaxed);
+                }
+            }
+            s if s.starts_with("resize,") => {
+                if let Some(dims) = s.strip_prefix("resize,") {
+                    if let Some((ww, hh)) = dims.split_once('x') {
+                        if let (Ok(ww), Ok(hh)) = (ww.parse::<u32>(), hh.parse::<u32>()) {
+                            let _ = w.set_inner_size(LogicalSize::new(ww as f64, hh as f64));
+                        }
+                    }
+                }
+            }
+            s if s.starts_with("cfg:") => {
+                if let Some(kv) = s.strip_prefix("cfg:") {
+                    if let Some((k, v)) = kv.split_once(':') {
+                        let mut cfg = load_config();
+                        match k {
+                            "theme" => cfg.theme = v.to_string(),
+                            "fontSize" => {
+                                if let Ok(n) = v.parse::<u32>() {
+                                    cfg.font_size = n;
+                                }
+                            }
+                            "fontFamily" => cfg.font_family = v.to_string(),
+                            "autoCopy" => cfg.auto_copy = v == "true",
+                            "copyDelay" => {
+                                if let Ok(n) = v.parse::<u32>() {
+                                    cfg.copy_delay = n;
+                                }
+                            }
+                            "autoStart" => {
+                                cfg.auto_start = v == "true";
+                                set_auto_start(cfg.auto_start);
+                            }
+                            "closeToTray" => {
+                                cfg.close_to_tray = v == "true";
+                                ctt.store(cfg.close_to_tray, Ordering::Relaxed);
+                            }
+                            "accent" => cfg.accent = v.to_string(),
+                            "flashDuration" => {
+                                if let Ok(n) = v.parse::<i32>() {
+                                    cfg.flash_duration = n;
+                                }
+                            }
+                            "remoteEnabled" => cfg.remote_enabled = v == "true",
+                            "remoteServer" => cfg.remote_server = v.trim().to_string(),
+                            "remoteToken" => cfg.remote_token = v.trim().to_string(),
+                            "syncId" => {
+                                let candidate = v.trim();
+                                if is_valid_sync_id(candidate) {
+                                    cfg.sync_id = candidate.to_string();
+                                }
+                            }
+                            "syncPassword" => {
+                                let candidate = v.trim();
+                                if !candidate.is_empty() {
+                                    cfg.sync_password = candidate.to_string();
+                                }
+                            }
+                            _ => {}
+                        }
+                        cfg.normalize();
+                        save_config(&cfg);
+                    }
+                }
+            }
+            _ => {}
         })
         .build(window.as_ref())
         .unwrap();
@@ -457,18 +599,24 @@ fn main() {
             if let Some(deadline) = *fd2.lock().unwrap() {
                 if now >= deadline {
                     fa2.store(false, Ordering::Relaxed);
-                    let _ = tr.set_icon(Some(TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap()));
+                    let _ = tr.set_icon(Some(
+                        TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap(),
+                    ));
                 }
             }
 
             // check clipboard: stop flash if content changed (user copied something else)
-            if fa2.load(Ordering::Relaxed) && now.duration_since(*last_clip_check.borrow()) > Duration::from_millis(800) {
+            if fa2.load(Ordering::Relaxed)
+                && now.duration_since(*last_clip_check.borrow()) > Duration::from_millis(800)
+            {
                 *last_clip_check.borrow_mut() = now;
                 if let Ok(mut cb) = Clipboard::new() {
                     if let Ok(current) = cb.get_text() {
                         if current != *lc.lock().unwrap() {
                             flash_active.store(false, Ordering::Relaxed);
-                            let _ = tr.set_icon(Some(TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap()));
+                            let _ = tr.set_icon(Some(
+                                TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap(),
+                            ));
                         }
                     }
                 }
@@ -478,30 +626,44 @@ fn main() {
                 *last_flash.borrow_mut() = now;
                 static mut SHOW: bool = false;
                 if unsafe { SHOW } {
-                    let _ = tr.set_icon(Some(TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap()));
+                    let _ = tr.set_icon(Some(
+                        TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap(),
+                    ));
                 } else {
                     let _ = tr.set_icon(None);
                 }
-                unsafe { SHOW = !SHOW; }
+                unsafe {
+                    SHOW = !SHOW;
+                }
             }
         }
 
         // tray clicks
         if let Ok(evt) = tray_evt_rx.try_recv() {
             match evt {
-                TrayIconEvent::Click { button: MouseButton::Left, .. } => {
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } => {
                     w2.set_visible(true);
                     w2.set_focus();
                     flash_active.store(false, Ordering::Relaxed);
-                    let _ = tr.set_icon(Some(TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap()));
+                    let _ = tr.set_icon(Some(
+                        TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap(),
+                    ));
                 }
-                TrayIconEvent::Click { button: MouseButton::Right, .. } => {
+                TrayIconEvent::Click {
+                    button: MouseButton::Right,
+                    ..
+                } => {
                     let menu = Menu::new();
                     let _ = menu.append_items(&[
                         &MenuItem::with_id(MenuId::new("restore"), "显示窗口", true, None),
                         &MenuItem::with_id(MenuId::new("quit"), "退出", true, None),
                     ]);
-                    unsafe { let _ = menu.show_context_menu_for_hwnd(w2.hwnd(), None); }
+                    unsafe {
+                        let _ = menu.show_context_menu_for_hwnd(w2.hwnd(), None);
+                    }
                 }
                 _ => {}
             }
@@ -514,7 +676,9 @@ fn main() {
                     w2.set_visible(true);
                     w2.set_focus();
                     flash_active.store(false, Ordering::Relaxed);
-                    let _ = tr.set_icon(Some(TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap()));
+                    let _ = tr.set_icon(Some(
+                        TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap(),
+                    ));
                 }
                 "quit" => std::process::exit(0),
                 _ => {}
@@ -538,7 +702,9 @@ fn main() {
             } => {
                 // stop flashing when window is focused
                 flash_active.store(false, Ordering::Relaxed);
-                let _ = tr.set_icon(Some(TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap()));
+                let _ = tr.set_icon(Some(
+                    TrayIcon::from_rgba((*nr).clone(), icon_w, icon_h).unwrap(),
+                ));
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),

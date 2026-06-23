@@ -1,44 +1,2088 @@
 package com.syncinput
 
+import android.animation.ValueAnimator
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
-import androidx.appcompat.app.AppCompatActivity
+import android.os.Handler
+import android.os.Looper
+import android.text.Editable
+import android.text.Html
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.util.Log
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.PopupWindow
+import android.widget.ScrollView
+import android.widget.TextView
+import com.google.zxing.integration.android.IntentIntegrator
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
+import org.json.JSONException
+import org.json.JSONObject
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : Activity() {
+
+    private lateinit var root: FrameLayout
+    private lateinit var header: FrameLayout
+    private lateinit var welcome: LinearLayout
+    private lateinit var inputPanel: LinearLayout
+    private lateinit var editor: EditText
+    private lateinit var titleText: TextView
+    private lateinit var subtitleText: TextView
+    private lateinit var welcomeTitle: TextView
+    private lateinit var welcomeSubtitle: TextView
+    private lateinit var statusText: TextView
+    private lateinit var themeButton: ImageButton
+    private var menuPopup: PopupWindow? = null
+    private var menuDrawerRoot: FrameLayout? = null
+    private var menuDrawerPage: View? = null
+    private var menuOverlayAnimator: ValueAnimator? = null
+    private var menuDismissAnimating = false
+    private var menuHostInput: EditText? = null
+    private var menuPortInput: EditText? = null
+    private var menuTokenInput: EditText? = null
+    private var menuLocalIdInput: EditText? = null
+    private var menuLocalPasswordInput: EditText? = null
+    private var menuTargetIdInput: EditText? = null
+    private var menuTargetPasswordInput: EditText? = null
+
+    private val collapsedHeight by lazy { dp(190) }
+    private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
+    private var expanded = false
+    private var darkMode = false
+    private var serverUrl = ""
+    private var remoteEnabled = false
+    private var accessToken = ""
+    private var localSyncId = DEFAULT_ROOM_ID
+    private var localSyncPassword = ""
+    private var targetSyncId = ""
+    private var targetSyncPassword = ""
+    private var editorFontSize = DEFAULT_FONT_SIZE
+    private var editorFontFamily = FONT_DEFAULT
+    private var panelAnimator: ValueAnimator? = null
+    private var lastEditorText = ""
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val syncClient by lazy {
+        OkHttpClient.Builder()
+            .pingInterval(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+    private var syncSocket: WebSocket? = null
+    private var syncProtocol = SyncProtocol.UNKNOWN
+    private var syncConnected = false
+    private var syncManuallyClosed = false
+    private var syncingFromRemote = false
+    private var remoteRev = 0L
+    private var syncSeq = 0L
+    private var deviceId = ""
+    private val sendSyncRunnable = Runnable { sendCurrentContent() }
+    private val reconnectRunnable = Runnable { connectSync() }
+    private val tucaoTicker = object : Runnable {
+        override fun run() {
+            if (!::statusText.isInitialized) return
+            setStatusMessage(nextTucaoMessage())
+            root.postDelayed(this, randomTucaoDelay())
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) {
-            val intent = Intent(
-                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                Uri.parse("package:$packageName")
-            )
-            startActivityForResult(intent, 1)
-        } else {
-            startService()
+        val hasRemotePreference = prefs.contains(KEY_REMOTE_ENABLED)
+        serverUrl = if (hasRemotePreference) prefs.getString(KEY_SERVER_URL, "") ?: "" else ""
+        remoteEnabled = prefs.getBoolean(KEY_REMOTE_ENABLED, false)
+        if (serverUrl.isBlank()) {
+            remoteEnabled = false
+            prefs.edit().putBoolean(KEY_REMOTE_ENABLED, false).apply()
         }
-    }
+        accessToken = prefs.getString(KEY_ACCESS_TOKEN, "") ?: ""
+        deviceId = loadDeviceId()
+        localSyncId = loadRoomId()
+        localSyncPassword = loadRoomPassword()
+        targetSyncId = prefs.getString(KEY_TARGET_ROOM_ID, "")?.let { normalizeRoomId(it) }.orEmpty()
+        targetSyncPassword = prefs.getString(KEY_TARGET_ROOM_PASSWORD, "")?.trim().orEmpty()
+        darkMode = prefs.getBoolean(KEY_DARK_MODE, false)
+        editorFontSize = prefs.getFloat(KEY_FONT_SIZE, DEFAULT_FONT_SIZE)
+        editorFontFamily = prefs.getString(KEY_FONT_FAMILY, FONT_DEFAULT) ?: FONT_DEFAULT
+        configureWindow(window)
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 1) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && Settings.canDrawOverlays(this)) {
-                startService()
+        root = FrameLayout(this).apply {
+            setBackgroundColor(pageColor())
+            clipChildren = false
+            isClickable = true
+            setOnClickListener {
+                if (!expanded) {
+                    editor.clearFocus()
+                    hideKeyboard()
+                }
             }
         }
-        finish()
+
+        header = buildHeader()
+        welcome = buildWelcome()
+        inputPanel = buildInputPanel()
+
+        root.addView(header)
+        root.addView(welcome)
+        root.addView(inputPanel)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (expanded && panelAnimator?.isRunning != true && root.height > 0) {
+                val params = inputPanel.layoutParams as FrameLayout.LayoutParams
+                params.height = root.height
+                inputPanel.layoutParams = params
+            }
+        }
+
+        setContentView(root)
+        startTucaoCycle(true)
+        connectSync()
     }
 
-    private fun startService() {
-        val intent = Intent(this, FloatingService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(intent)
+    private fun configureWindow(window: Window) {
+        window.statusBarColor = pageColor()
+        window.navigationBarColor = pageColor()
+        window.decorView.systemUiVisibility = if (darkMode) {
+            0
         } else {
-            startService(intent)
+            View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
+    }
+
+    private fun buildHeader(): FrameLayout {
+        val bar = FrameLayout(this)
+        bar.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(96),
+            Gravity.TOP
+        )
+
+        val scan = compactIconButton(R.drawable.ic_menu_lines).apply {
+            contentDescription = "菜单"
+            setOnClickListener { showMenuPanel() }
+        }
+        bar.addView(scan, FrameLayout.LayoutParams(dp(38), dp(42), Gravity.START or Gravity.TOP).apply {
+            leftMargin = dp(16)
+            topMargin = dp(16)
+        })
+
+        val titleBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+        }
+        titleText = TextView(this).apply {
+            text = "SyncInput"
+            setTextColor(primaryTextColor())
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+        }
+        titleBlock.addView(titleText)
+        subtitleText = TextView(this).apply {
+            text = subtitleLabel()
+            setTextColor(mutedTextColor())
+            textSize = 15f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleBlock.addView(subtitleText)
+        bar.addView(titleBlock, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER
+        ))
+
+        val rightActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        themeButton = compactIconButton(themeIcon(), tint = false).apply {
+            contentDescription = "颜色模式"
+            setOnClickListener { toggleColorMode() }
+        }
+        rightActions.addView(themeButton, LinearLayout.LayoutParams(dp(38), dp(42)))
+        val newChat = compactIconButton(R.drawable.ic_chat_add).apply {
+            contentDescription = "聊天模式"
+        }
+        rightActions.addView(newChat, LinearLayout.LayoutParams(dp(38), dp(42)).apply {
+            leftMargin = dp(4)
+        })
+        bar.addView(rightActions, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(42),
+            Gravity.END or Gravity.TOP
+        ).apply {
+            rightMargin = dp(16)
+            topMargin = dp(16)
+        })
+        return bar
+    }
+
+    private fun buildWelcome(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ).apply {
+                bottomMargin = dp(126)
+            }
+
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.logo_strawberry)
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                elevation = dp(8).toFloat()
+            }, LinearLayout.LayoutParams(dp(212), dp(212)))
+
+            welcomeTitle = TextView(this@MainActivity).apply {
+                text = "欢迎使用 SyncInput!"
+                setTextColor(primaryTextColor())
+                textSize = 28f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            }
+            addView(welcomeTitle, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(34)
+            })
+
+            welcomeSubtitle = TextView(this@MainActivity).apply {
+                text = "手机与电脑共享同一个输入框"
+                setTextColor(mutedTextColor())
+                textSize = 15f
+                gravity = Gravity.CENTER
+            }
+            addView(welcomeSubtitle, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(8)
+            })
+        }
+    }
+
+    private fun buildInputPanel(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(22), dp(16), dp(12))
+            background = panelBackground(dp(30).toFloat())
+            elevation = dp(18).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                collapsedHeight,
+                Gravity.BOTTOM
+            )
+
+            editor = BackAwareEditText(this@MainActivity) { event ->
+                handleBackKey(event)
+            }.apply {
+                hint = "发送消息..."
+                setHintTextColor(mutedTextColor())
+                setTextColor(primaryTextColor())
+                textSize = editorFontSize
+                typeface = typefaceFor(editorFontFamily)
+                gravity = Gravity.TOP or Gravity.START
+                background = null
+                minLines = 3
+                inputType = InputType.TYPE_CLASS_TEXT or
+                    InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                setSingleLine(false)
+                isVerticalScrollBarEnabled = true
+                setPadding(0, 0, 0, 0)
+                setOnFocusChangeListener { _, hasFocus ->
+                    if (hasFocus) expandInput()
+                }
+                setOnClickListener { expandInput() }
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                    override fun afterTextChanged(s: Editable?) {
+                        handleEditorTextChanged(s?.toString().orEmpty())
+                        scheduleSyncSend()
+                    }
+                })
+            }
+            addView(editor, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            ))
+
+            addView(buildInputToolbar(), LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(42)
+            ))
+        }
+    }
+
+    private fun buildInputToolbar(): LinearLayout {
+        return LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.HORIZONTAL
+
+            statusText = TextView(this@MainActivity).apply {
+                text = statusLabel()
+                setTextColor(Color.rgb(250, 127, 81))
+                textSize = 13f
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            addView(statusText, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+            })
+
+        }
+    }
+
+    private fun iconButton(icon: Int, tint: Boolean = true): ImageButton {
+        return ImageButton(this).apply {
+            setImageResource(icon)
+            setBackgroundColor(Color.TRANSPARENT)
+            if (tint) {
+                setColorFilter(primaryTextColor())
+            } else {
+                clearColorFilter()
+            }
+            scaleType = ImageView.ScaleType.CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+    }
+
+    private fun compactIconButton(icon: Int, tint: Boolean = true): ImageButton {
+        return ImageButton(this).apply {
+            setImageResource(icon)
+            setBackgroundColor(Color.TRANSPARENT)
+            if (tint) {
+                setColorFilter(primaryTextColor())
+            } else {
+                clearColorFilter()
+            }
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            adjustViewBounds = true
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+        }
+    }
+
+    private fun themeIcon(): Int {
+        return if (darkMode) R.drawable.theme_sun else R.drawable.theme_moon
+    }
+
+    private fun startQrScan() {
+        dismissMenuPanel(animated = false)
+        if (expanded) collapseInput()
+        IntentIntegrator(this).apply {
+            setCaptureActivity(QrScanActivity::class.java)
+            setDesiredBarcodeFormats(listOf("QR_CODE"))
+            setPrompt("扫描 Win 客户端二维码")
+            setBeepEnabled(false)
+            setBarcodeImageEnabled(false)
+            setOrientationLocked(false)
+        }.initiateScan()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
+        if (result != null) {
+            val scanned = result.contents
+            if (scanned.isNullOrBlank()) {
+                setStatusMessage(statusLabel())
+            } else {
+                applyScannedServer(scanned)
+            }
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    private fun applyScannedServer(raw: String) {
+        val parsed = parseServer(raw)
+        if (parsed == null) {
+            setStatusMessage("二维码格式无效")
+            return
+        }
+        serverUrl = parsed.url
+        accessToken = parsed.token ?: accessToken
+        parsed.roomId?.let { targetSyncId = it }
+        parsed.roomPassword?.let { targetSyncPassword = it }
+        remoteEnabled = true
+        prefs.edit()
+            .putString(KEY_SERVER_URL, serverUrl)
+            .putString(KEY_ACCESS_TOKEN, accessToken)
+            .putString(KEY_TARGET_ROOM_ID, targetSyncId)
+            .putString(KEY_TARGET_ROOM_PASSWORD, targetSyncPassword)
+            .putBoolean(KEY_REMOTE_ENABLED, true)
+            .apply()
+        subtitleText.text = subtitleLabel()
+        setStatusMessage(statusLabel())
+        startTucaoCycle(false)
+        connectSync()
+    }
+
+    private fun normalizeServer(raw: String): String? {
+        return parseServer(raw)?.url
+    }
+
+    private fun parseServer(raw: String): ParsedServer? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("syncinput://", ignoreCase = true)) {
+            val syncUri = Uri.parse(trimmed)
+            val server = syncUri.getQueryParameter("server")
+                ?: syncUri.getQueryParameter("url")
+                ?: syncUri.host
+            val token = syncUri.getQueryParameter("token")
+                ?: syncUri.getQueryParameter("access_token")
+            val roomId = syncUri.getQueryParameter("id")
+                ?: syncUri.getQueryParameter("room_id")
+                ?: syncUri.getQueryParameter("room")
+            val roomPassword = syncUri.getQueryParameter("password")
+                ?: syncUri.getQueryParameter("room_password")
+            return server?.let { parseServer(it) }?.let {
+                it.copy(
+                    token = token ?: it.token,
+                    roomId = normalizeRoomId(roomId.orEmpty()) ?: it.roomId,
+                    roomPassword = roomPassword?.trim()?.takeIf { value -> value.isNotEmpty() } ?: it.roomPassword
+                )
+            }
+        }
+
+        val candidate = if (trimmed.contains("://")) trimmed else "http://$trimmed"
+        val uri = Uri.parse(candidate)
+        val scheme = uri.scheme?.lowercase()
+        val host = uri.host
+        if (scheme !in SUPPORTED_SCHEMES || host.isNullOrBlank()) return null
+
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        val portValue = if (uri.port > 0) uri.port.toString() else ""
+        val path = uri.encodedPath
+            ?.takeIf { it.isNotBlank() && it != "/" }
+            ?: ""
+        val token = uri.getQueryParameter("token")
+            ?: uri.getQueryParameter("access_token")
+        val roomId = uri.getQueryParameter("id")
+            ?: uri.getQueryParameter("room_id")
+            ?: uri.getQueryParameter("room")
+        val roomPassword = uri.getQueryParameter("password")
+            ?: uri.getQueryParameter("room_password")
+        return ParsedServer(
+            "$scheme://$host$port$path",
+            host,
+            portValue,
+            token,
+            normalizeRoomId(roomId.orEmpty()),
+            roomPassword?.trim()?.takeIf { it.isNotEmpty() }
+        )
+    }
+
+    private fun subtitleLabel(): String {
+        return if (!remoteEnabled || serverUrl.isBlank()) "远程同步输入框" else displayServer(serverUrl)
+    }
+
+    private fun statusLabel(): String {
+        return "吐槽栏"
+    }
+
+    private fun setStatusMessage(message: String) {
+        if (::statusText.isInitialized) statusText.text = message
+    }
+
+    private fun handleEditorTextChanged(text: String) {
+        if (!::root.isInitialized || !::statusText.isInitialized) return
+        root.removeCallbacks(tucaoTicker)
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            lastEditorText = ""
+            root.postDelayed(tucaoTicker, 1200L)
+            return
+        }
+        if (trimmed != lastEditorText) {
+            lastEditorText = trimmed
+            setStatusMessage(pick(TYPING_MSGS))
+            root.postDelayed(tucaoTicker, randomTucaoDelay())
+        }
+    }
+
+    private fun startTucaoCycle(immediate: Boolean = false) {
+        if (!::root.isInitialized || !::statusText.isInitialized) return
+        root.removeCallbacks(tucaoTicker)
+        if (immediate) {
+            setStatusMessage(nextTucaoMessage())
+        }
+        root.postDelayed(tucaoTicker, randomTucaoDelay())
+    }
+
+    private fun nextTucaoMessage(): String {
+        return if (!remoteEnabled || serverUrl.isBlank()) {
+            pick(NO_SERVER_MSGS)
+        } else if (editor.text?.toString()?.trim().isNullOrEmpty()) {
+            pick(IDLE_MSGS)
+        } else {
+            pick(AFTER_TYPING_MSGS)
+        }
+    }
+
+    private fun pick(items: Array<String>): String {
+        return items[(Math.random() * items.size).toInt().coerceIn(0, items.lastIndex)]
+    }
+
+    private fun randomTucaoDelay(): Long {
+        return (5000L + (Math.random() * 10000L).toLong())
+    }
+
+    private fun displayServer(value: String): String {
+        val uri = Uri.parse(value)
+        val host = uri.host ?: return value
+        val port = if (uri.port > 0) ":${uri.port}" else ""
+        return "$host$port"
+    }
+
+    private fun loadDeviceId(): String {
+        val existing = prefs.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) return existing
+        val generated = "android-${UUID.randomUUID()}"
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
+    }
+
+    private fun loadRoomId(): String {
+        val existing = prefs.getString(KEY_ROOM_ID, null)
+            ?.let { normalizeRoomId(it) }
+        if (!existing.isNullOrBlank()) return existing
+        val generated = generateSyncId()
+        prefs.edit().putString(KEY_ROOM_ID, generated).apply()
+        return generated
+    }
+
+    private fun loadRoomPassword(): String {
+        val existing = prefs.getString(KEY_ROOM_PASSWORD, null)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (!existing.isNullOrBlank()) return existing
+        val generated = generateRoomPassword()
+        prefs.edit().putString(KEY_ROOM_PASSWORD, generated).apply()
+        return generated
+    }
+
+    private fun effectiveRoomId(): String {
+        return targetSyncId.takeIf { it.isNotBlank() } ?: localSyncId
+    }
+
+    private fun effectiveRoomPassword(): String {
+        return targetSyncPassword.takeIf { it.isNotBlank() } ?: localSyncPassword
+    }
+
+    private fun normalizeRoomId(value: String): String? {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty() || trimmed.length > 128) return null
+        return if (trimmed.all { it.isLetterOrDigit() || it == '-' || it == '_' }) trimmed else null
+    }
+
+    private fun generateSyncId(): String {
+        val value = 100_000_000 + java.security.SecureRandom().nextInt(900_000_000)
+        return value.toString()
+    }
+
+    private fun generateRoomPassword(): String {
+        val alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789"
+        val random = java.security.SecureRandom()
+        return buildString {
+            repeat(8) {
+                append(alphabet[random.nextInt(alphabet.length)])
+            }
+        }
+    }
+
+    private fun connectSync() {
+        if (!remoteEnabled || serverUrl.isBlank()) {
+            disconnectSync()
+            return
+        }
+        val wsUrl = buildWebSocketUrl(serverUrl) ?: run {
+            setStatusMessage("服务器地址无效")
+            return
+        }
+
+        syncManuallyClosed = false
+        mainHandler.removeCallbacks(reconnectRunnable)
+        syncSocket?.cancel()
+        syncSocket = null
+        syncConnected = false
+        syncProtocol = SyncProtocol.UNKNOWN
+        remoteRev = 0L
+        Log.i(
+            TAG,
+            "connectSync wsUrl=$wsUrl remoteEnabled=$remoteEnabled tokenPresent=${accessToken.isNotBlank()}"
+        )
+        setStatusMessage("正在连接 ${displayServer(serverUrl)}")
+
+        val request = Request.Builder().url(wsUrl).build()
+        syncSocket = syncClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                Log.i(TAG, "websocket onOpen http=${response.code}")
+                runOnUiThread {
+                    syncConnected = true
+                    setStatusMessage("已连接，等待同步状态")
+                    sendRemoteHello(webSocket)
+                }
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                Log.d(TAG, "websocket onMessage ${text.take(160)}")
+                runOnUiThread { handleSyncMessage(text) }
+            }
+
+            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                Log.w(TAG, "websocket binary message size=${bytes.size}")
+                runOnUiThread {
+                    setStatusMessage("收到压缩消息，但 Android 暂未启用压缩")
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                Log.i(TAG, "websocket onClosing code=$code reason=$reason")
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.i(TAG, "websocket onClosed code=$code reason=$reason")
+                runOnUiThread { handleSyncClosed(reason.ifBlank { "连接已关闭" }) }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.e(TAG, "websocket onFailure http=${response?.code}", t)
+                runOnUiThread { handleSyncClosed(t.message ?: "连接失败") }
+            }
+        })
+    }
+
+    private fun disconnectSync() {
+        syncManuallyClosed = true
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.removeCallbacks(sendSyncRunnable)
+        syncConnected = false
+        syncProtocol = SyncProtocol.UNKNOWN
+        syncSocket?.close(1000, "user disabled remote sync")
+        syncSocket = null
+    }
+
+    private fun handleSyncClosed(reason: String) {
+        syncConnected = false
+        syncProtocol = SyncProtocol.UNKNOWN
+        syncSocket = null
+        if (syncManuallyClosed || !remoteEnabled || serverUrl.isBlank()) return
+        setStatusMessage("同步断开：$reason")
+        mainHandler.removeCallbacks(reconnectRunnable)
+        mainHandler.postDelayed(reconnectRunnable, RECONNECT_DELAY_MS)
+    }
+
+    private fun sendRemoteHello(webSocket: WebSocket) {
+        val connectRoomId = effectiveRoomId()
+        val connectRoomPassword = effectiveRoomPassword()
+        val hello = JSONObject()
+            .put("type", "client.hello")
+            .put("v", 1)
+            .put("room_id", connectRoomId)
+            .put("device_id", deviceId)
+            .put("device_name", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            .put("capabilities", JSONObject()
+                .put("compression", org.json.JSONArray().put("none"))
+                .put("patch", false)
+                .put("assets", false)
+            )
+        if (connectRoomPassword.isNotBlank()) {
+            hello.put("room_password", connectRoomPassword)
+        }
+        if (accessToken.isNotBlank()) {
+            hello.put("token", accessToken)
+        }
+        Log.i(TAG, "send client.hello room=$connectRoomId tokenPresent=${accessToken.isNotBlank()}")
+        webSocket.send(hello.toString())
+    }
+
+    private fun handleSyncMessage(text: String) {
+        val msg = try {
+            JSONObject(text)
+        } catch (_: JSONException) {
+            setStatusMessage("同步消息格式无效")
+            Log.w(TAG, "invalid sync message")
+            return
+        }
+
+        val messageType = msg.optString("type")
+        Log.i(TAG, "handleSyncMessage type=$messageType")
+        when (messageType) {
+            "server.hello" -> {
+                syncProtocol = SyncProtocol.REMOTE
+                remoteRev = msg.optLong("rev", remoteRev)
+                setStatusMessage("远程服务器已连接")
+            }
+            "state" -> {
+                syncProtocol = SyncProtocol.REMOTE
+                remoteRev = msg.optLong("rev", remoteRev)
+                applyRemotePayload(msg.optJSONObject("payload"))
+                setStatusMessage("同步状态已更新")
+            }
+            "remote.edit" -> {
+                syncProtocol = SyncProtocol.REMOTE
+                remoteRev = msg.optLong("rev", remoteRev)
+                applyRemotePayload(msg.optJSONObject("payload"))
+                setStatusMessage("收到远端修改")
+            }
+            "ack" -> {
+                syncProtocol = SyncProtocol.REMOTE
+                remoteRev = msg.optLong("rev", remoteRev)
+            }
+            "conflict" -> {
+                syncProtocol = SyncProtocol.REMOTE
+                remoteRev = msg.optLong("current_rev", remoteRev)
+                applyRemotePayload(msg.optJSONObject("payload"))
+                setStatusMessage("同步冲突，已采用服务器状态")
+            }
+            "presence" -> {
+                val count = msg.optInt("count", 1)
+                setStatusMessage(if (count >= 2) "对端已连接" else "已连接，等待对端")
+            }
+            "pong" -> Unit
+            "error" -> {
+                val code = msg.optString("code", "error")
+                val message = msg.optString("message", "同步错误")
+                setStatusMessage("$code: $message")
+            }
+            "content" -> {
+                syncProtocol = SyncProtocol.LEGACY
+                applyRemoteText(legacyHtmlToText(msg.optString("data", "")))
+                setStatusMessage("局域网同步已连接")
+            }
+            "clients" -> {
+                syncProtocol = SyncProtocol.LEGACY
+                val count = msg.optInt("count", 1)
+                setStatusMessage(if (count >= 2) "手机与电脑已连接" else "已连接，等待电脑")
+            }
+        }
+    }
+
+    private fun applyRemotePayload(payload: JSONObject?) {
+        if (payload == null) return
+        when (payload.optString("kind", "text")) {
+            "text" -> applyRemoteText(payload.optString("text", ""))
+            "html" -> applyRemoteText(legacyHtmlToText(payload.optString("html", "")))
+            else -> applyRemoteText(payload.optString("text", ""))
+        }
+    }
+
+    private fun applyRemoteText(text: String) {
+        if (!::editor.isInitialized) return
+        if (editor.text?.toString() == text) return
+        syncingFromRemote = true
+        editor.setText(text)
+        editor.setSelection(editor.text?.length ?: 0)
+        syncingFromRemote = false
+        lastEditorText = text.trim()
+    }
+
+    private fun scheduleSyncSend() {
+        if (syncingFromRemote) return
+        if (!remoteEnabled || serverUrl.isBlank() || !syncConnected) return
+        mainHandler.removeCallbacks(sendSyncRunnable)
+        mainHandler.postDelayed(sendSyncRunnable, SYNC_DEBOUNCE_MS)
+    }
+
+    private fun sendCurrentContent() {
+        if (!remoteEnabled || serverUrl.isBlank() || !syncConnected) return
+        val webSocket = syncSocket ?: return
+        val text = editor.text?.toString().orEmpty()
+        when (syncProtocol) {
+            SyncProtocol.REMOTE -> sendRemoteEdit(webSocket, text)
+            SyncProtocol.LEGACY -> sendLegacyEdit(webSocket, text)
+            SyncProtocol.UNKNOWN -> Unit
+        }
+    }
+
+    private fun sendRemoteEdit(webSocket: WebSocket, text: String) {
+        syncSeq += 1
+        val payload = JSONObject()
+            .put("kind", "text")
+            .put("text", text)
+        val edit = JSONObject()
+            .put("type", "edit.full")
+            .put("v", 1)
+            .put("room_id", effectiveRoomId())
+            .put("device_id", deviceId)
+            .put("seq", syncSeq)
+            .put("base_rev", remoteRev)
+            .put("payload", payload)
+        webSocket.send(edit.toString())
+    }
+
+    private fun sendLegacyEdit(webSocket: WebSocket, text: String) {
+        val edit = JSONObject()
+            .put("type", "content")
+            .put("data", plainTextToLegacyHtml(text))
+        webSocket.send(edit.toString())
+    }
+
+    private fun buildWebSocketUrl(value: String): String? {
+        val uri = Uri.parse(value)
+        val host = uri.host ?: return null
+        val scheme = when (uri.scheme?.lowercase()) {
+            "https", "wss" -> "wss"
+            "http", "ws", null -> "ws"
+            else -> return null
+        }
+        val authority = buildString {
+            append(host)
+            if (uri.port > 0) append(":").append(uri.port)
+        }
+        val path = uri.encodedPath
+            ?.takeIf { it.isNotBlank() && it != "/" }
+            ?: "/ws"
+        return Uri.Builder()
+            .scheme(scheme)
+            .encodedAuthority(authority)
+            .encodedPath(path)
+            .build()
+            .toString()
+    }
+
+    private fun plainTextToLegacyHtml(value: String): String {
+        return TextUtils.htmlEncode(value).replace("\n", "<br>")
+    }
+
+    private fun legacyHtmlToText(value: String): String {
+        return Html.fromHtml(value, Html.FROM_HTML_MODE_LEGACY).toString()
+            .trimEnd('\n')
+    }
+
+    private fun showMenuPanel() {
+        dismissMenuPanel(animated = false)
+        hideKeyboard()
+
+        val panelWidth = ((root.width * 0.86f).toInt())
+            .coerceAtMost(dp(380))
+            .coerceAtLeast(dp(292))
+        val drawerRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+        val drawerPage = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = drawerBackground(menuColor(), dp(28).toFloat())
+            elevation = dp(12).toFloat()
+            isClickable = true
+            translationX = -panelWidth.toFloat()
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), 0, dp(18), dp(18))
+        }
+
+        val parsedServer = parseServer(serverUrl)
+        val hostInput = serverHostInput(parsedServer?.host.orEmpty())
+        val portInput = serverPortInput(parsedServer?.port.orEmpty())
+        val localIdInput = localIdInput()
+        val localPasswordInput = localPasswordInput()
+        val targetIdInput = targetIdInput()
+        val targetPasswordInput = targetPasswordInput()
+        val tokenInput = accessTokenInput()
+        menuHostInput = hostInput
+        menuPortInput = portInput
+        menuLocalIdInput = localIdInput
+        menuLocalPasswordInput = localPasswordInput
+        menuTargetIdInput = targetIdInput
+        menuTargetPasswordInput = targetPasswordInput
+        menuTokenInput = tokenInput
+        val remoteSwitch = CheckBox(this).apply {
+            isChecked = remoteEnabled
+            setTextColor(primaryTextColor())
+            buttonTintList = android.content.res.ColorStateList.valueOf(accentColor())
+            setOnCheckedChangeListener { _, checked ->
+                remoteEnabled = checked
+                setRemoteControlsEnabled(checked, hostInput, portInput, tokenInput)
+                prefs.edit().putBoolean(KEY_REMOTE_ENABLED, checked).apply()
+                subtitleText.text = subtitleLabel()
+                setStatusMessage(statusLabel())
+                if (checked) {
+                    connectSync()
+                } else {
+                    disconnectSync()
+                }
+            }
+        }
+        panel.addView(collapsibleMenuSection("输入") { content ->
+            content.addView(settingRow("字体大小", fontSizeControl()))
+            content.addView(settingRow("字体", fontFamilyControl()))
+        })
+        panel.addView(menuDivider())
+        panel.addView(collapsibleMenuSection("连接") { content ->
+            content.addView(settingRow("远程服务器", remoteSwitch))
+            content.addView(settingRow("IP/域名", hostInput))
+            content.addView(settingRow("端口", portInput))
+            content.addView(menuSubSection("本机"))
+            content.addView(settingRow("ID", localIdInput))
+            content.addView(settingRow("Password", localPasswordInput))
+            content.addView(menuSubSection("目标设备"))
+            content.addView(settingRow("ID", targetIdInput))
+            content.addView(settingRow("Password", targetPasswordInput))
+            content.addView(settingRow("Token", tokenInput))
+            content.addView(menuActions(
+                menuAction("更新连接", selected = true) {
+                    saveMenuServerInputs()
+                    hideKeyboard()
+                }
+            ))
+            content.addView(menuActions(
+                menuAction("扫一扫连接") {
+                    dismissMenuPanel { startQrScan() }
+                },
+                menuAction("清除目标") {
+                    clearTargetCredentials(targetIdInput, targetPasswordInput)
+                },
+                menuAction("清除服务器") {
+                    clearServer(hostInput, portInput, tokenInput)
+                    remoteSwitch.isChecked = false
+                }
+            ))
+        })
+        panel.addView(menuDivider())
+        panel.addView(collapsibleMenuSection("界面") { content ->
+            content.addView(settingRow("颜色模式", menuAction(if (darkMode) "浅色模式" else "深色模式") {
+                toggleColorMode()
+            }))
+        })
+
+        val scroller = ScrollView(this).apply {
+            isFillViewport = false
+            isVerticalScrollBarEnabled = true
+            scrollBarStyle = View.SCROLLBARS_INSIDE_INSET
+            isClickable = true
+            addView(panel, ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+        drawerPage.addView(menuHeader("设置"), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        drawerPage.addView(scroller, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ))
+        drawerPage.addView(menuFooter(), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        drawerRoot.addView(drawerPage, FrameLayout.LayoutParams(
+            panelWidth,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            Gravity.START
+        ))
+
+        menuPopup = PopupWindow(
+            drawerRoot,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            true
+        ).apply {
+            isOutsideTouchable = false
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            elevation = dp(10).toFloat()
+            setOnDismissListener {
+                if (!menuDismissAnimating) {
+                    menuPopup = null
+                    menuDrawerRoot = null
+                    menuDrawerPage = null
+                    menuOverlayAnimator?.cancel()
+                    menuOverlayAnimator = null
+                }
+            }
+            showAtLocation(root, Gravity.START or Gravity.TOP, 0, 0)
+        }
+        menuDrawerRoot = drawerRoot
+        menuDrawerPage = drawerPage
+        drawerRoot.setOnClickListener { dismissMenuPanel() }
+        drawerRoot.isFocusableInTouchMode = true
+        drawerRoot.setOnKeyListener { _, keyCode, event ->
+            if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                dismissMenuPanel()
+                true
+            } else {
+                false
+            }
+        }
+        drawerRoot.requestFocus()
+        drawerRoot.post {
+            animateDrawerOverlay(drawerRoot, 0, 96, MENU_ANIM_MS)
+            drawerPage.animate()
+                .translationX(0f)
+                .setDuration(MENU_ANIM_MS)
+                .setInterpolator(DecelerateInterpolator(1.4f))
+                .start()
+        }
+    }
+
+    private fun dismissMenuPanel(animated: Boolean = true, afterDismiss: (() -> Unit)? = null) {
+        val popup = menuPopup
+        val drawerRoot = menuDrawerRoot
+        val drawerPage = menuDrawerPage
+        if (popup == null || drawerRoot == null || drawerPage == null || !animated) {
+            menuOverlayAnimator?.cancel()
+            menuOverlayAnimator = null
+            drawerPage?.animate()?.cancel()
+            popup?.dismiss()
+            menuPopup = null
+            menuDrawerRoot = null
+            menuDrawerPage = null
+            menuDismissAnimating = false
+            afterDismiss?.invoke()
+            return
+        }
+        if (menuDismissAnimating) return
+        menuDismissAnimating = true
+        drawerPage.animate().cancel()
+        animateDrawerOverlay(drawerRoot, 96, 0, MENU_ANIM_MS)
+        drawerPage.animate()
+            .translationX(-drawerPage.width.coerceAtLeast(1).toFloat())
+            .setDuration(MENU_ANIM_MS)
+            .setInterpolator(DecelerateInterpolator(1.1f))
+            .withEndAction {
+                popup.dismiss()
+                menuPopup = null
+                menuDrawerRoot = null
+                menuDrawerPage = null
+                menuOverlayAnimator = null
+                menuDismissAnimating = false
+                afterDismiss?.invoke()
+            }
+            .start()
+    }
+
+    private fun animateDrawerOverlay(view: View, fromAlpha: Int, toAlpha: Int, durationMs: Long) {
+        menuOverlayAnimator?.cancel()
+        menuOverlayAnimator = ValueAnimator.ofInt(fromAlpha, toAlpha).apply {
+            duration = durationMs
+            interpolator = DecelerateInterpolator(1.2f)
+            addUpdateListener { animator ->
+                view.setBackgroundColor(Color.argb(animator.animatedValue as Int, 0, 0, 0))
+            }
+            start()
+        }
+    }
+
+    private fun menuHeader(textValue: String): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(22), dp(26), dp(18), dp(12))
+            addView(TextView(this@MainActivity).apply {
+                text = textValue
+                setTextColor(primaryTextColor())
+                textSize = 20f
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, dp(46), 1f))
+            addView(ImageButton(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_scan_fast)
+                clearColorFilter()
+                background = roundedStrokeBackground(menuItemColor(), dp(12).toFloat(), subtleBorderColor())
+                contentDescription = "扫一扫"
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(9), dp(9), dp(9), dp(9))
+                setOnClickListener {
+                    dismissMenuPanel { startQrScan() }
+                }
+            }, LinearLayout.LayoutParams(dp(46), dp(46)))
+        }
+    }
+
+    private fun menuSection(textValue: String): TextView {
+        return TextView(this).apply {
+            text = textValue
+            setTextColor(mutedTextColor())
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.04f
+            setPadding(dp(4), dp(8), dp(4), dp(6))
+        }
+    }
+
+    private fun menuSubSection(textValue: String): TextView {
+        return menuSection(textValue).apply {
+            setPadding(dp(4), dp(14), dp(4), dp(4))
+        }
+    }
+
+    private fun collapsibleMenuSection(
+        textValue: String,
+        initiallyExpanded: Boolean = true,
+        buildContent: (LinearLayout) -> Unit
+    ): LinearLayout {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        buildContent(content)
+
+        val arrow = TextView(this).apply {
+            text = if (initiallyExpanded) "-" else "+"
+            setTextColor(mutedTextColor())
+            textSize = 16f
+            gravity = Gravity.CENTER
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            setPadding(dp(4), dp(10), dp(2), dp(8))
+            addView(TextView(this@MainActivity).apply {
+                text = textValue
+                setTextColor(mutedTextColor())
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                letterSpacing = 0.04f
+            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(arrow, LinearLayout.LayoutParams(dp(28), dp(28)))
+            setOnClickListener {
+                setCollapsibleContentExpanded(content, arrow, content.visibility != View.VISIBLE)
+            }
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            addView(content, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            if (!initiallyExpanded) content.visibility = View.GONE
+        }
+    }
+
+    private fun setCollapsibleContentExpanded(content: View, indicator: TextView, expanded: Boolean) {
+        if (expanded && content.visibility == View.VISIBLE) return
+        if (!expanded && content.visibility != View.VISIBLE) return
+
+        val parentWidth = ((content.parent as? View)?.width ?: root.width).coerceAtLeast(dp(260))
+        val widthSpec = View.MeasureSpec.makeMeasureSpec(parentWidth, View.MeasureSpec.AT_MOST)
+        val heightSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        content.measure(widthSpec, heightSpec)
+        val targetHeight = content.measuredHeight.coerceAtLeast(1)
+        val startHeight = if (expanded) 0 else content.height.coerceAtLeast(targetHeight)
+        val endHeight = if (expanded) targetHeight else 0
+        val params = content.layoutParams
+
+        if (expanded) {
+            content.visibility = View.VISIBLE
+            content.alpha = 0f
+            params.height = 0
+            content.layoutParams = params
+        }
+        indicator.text = if (expanded) "-" else "+"
+        ValueAnimator.ofInt(startHeight, endHeight).apply {
+            duration = SECTION_ANIM_MS
+            interpolator = DecelerateInterpolator(1.2f)
+            addUpdateListener { animator ->
+                val value = animator.animatedValue as Int
+                params.height = value
+                content.layoutParams = params
+                content.alpha = if (expanded) {
+                    value.toFloat() / targetHeight
+                } else {
+                    value.toFloat() / startHeight.coerceAtLeast(1)
+                }.coerceIn(0f, 1f)
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    params.height = ViewGroup.LayoutParams.WRAP_CONTENT
+                    content.layoutParams = params
+                    content.alpha = 1f
+                    if (!expanded) content.visibility = View.GONE
+                }
+            })
+            start()
+        }
+    }
+
+    private fun settingRow(label: String, control: View): LinearLayout {
+        return LinearLayout(this).apply {
+            if (control is CheckBox) {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(6), 0, dp(10))
+                addView(TextView(this@MainActivity).apply {
+                    text = label
+                    setTextColor(primaryTextColor())
+                    textSize = 15f
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, dp(50), 1f))
+                addView(control, LinearLayout.LayoutParams(dp(54), dp(50)))
+                return@apply
+            }
+
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.START
+            setPadding(0, dp(8), 0, dp(12))
+            addView(TextView(this@MainActivity).apply {
+                text = label
+                setTextColor(mutedTextColor())
+                textSize = 13f
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            })
+            addView(control, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                if (control is EditText) dp(52) else ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+    }
+
+    private fun fontSizeControl(): LinearLayout {
+        val value = TextView(this).apply {
+            text = editorFontSize.toInt().toString()
+            setTextColor(primaryTextColor())
+            textSize = 14f
+            gravity = Gravity.CENTER
+        }
+        fun changeFont(delta: Float) {
+            editorFontSize = (editorFontSize + delta).coerceIn(14f, 30f)
+            value.text = editorFontSize.toInt().toString()
+            prefs.edit().putFloat(KEY_FONT_SIZE, editorFontSize).apply()
+            applyEditorFont()
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(menuAction("-") { changeFont(-1f) }, LinearLayout.LayoutParams(dp(40), dp(36)))
+            addView(value, LinearLayout.LayoutParams(dp(48), dp(36)))
+            addView(menuAction("+") { changeFont(1f) }, LinearLayout.LayoutParams(dp(40), dp(36)))
+        }
+    }
+
+    private fun fontFamilyControl(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val choices = listOf(
+                FONT_DEFAULT to "默认",
+                FONT_SERIF to "衬线",
+                FONT_MONO to "等宽"
+            )
+            choices.forEachIndexed { index, (value, label) ->
+                addView(menuAction(label, editorFontFamily == value) {
+                    editorFontFamily = value
+                    prefs.edit().putString(KEY_FONT_FAMILY, value).apply()
+                    applyEditorFont()
+                    dismissMenuPanel(animated = false) { showMenuPanel() }
+                }, LinearLayout.LayoutParams(0, dp(36), 1f).apply {
+                    if (index > 0) leftMargin = dp(6)
+                })
+            }
+        }
+    }
+
+    private fun serverHostInput(value: String): EditText {
+        return menuEditText(value, "服务器 IP 或域名", InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI).apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                override fun afterTextChanged(s: Editable?) = Unit
+            })
+        }
+    }
+
+    private fun serverPortInput(value: String): EditText {
+        return menuEditText(value, "8787", InputType.TYPE_CLASS_NUMBER).apply {
+            filters = arrayOf(android.text.InputFilter.LengthFilter(5))
+        }
+    }
+
+    private fun localIdInput(): EditText {
+        return menuEditText(
+            localSyncId,
+            "Local ID",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            enabled = true
+        ).apply {
+            filters = arrayOf(android.text.InputFilter.LengthFilter(128))
+        }
+    }
+
+    private fun localPasswordInput(): EditText {
+        return menuPasswordEditText(
+            localSyncPassword,
+            "Local Password",
+            enabled = true
+        )
+    }
+
+    private fun targetIdInput(): EditText {
+        return menuEditText(
+            targetSyncId,
+            "Target ID",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            enabled = true
+        ).apply {
+            filters = arrayOf(android.text.InputFilter.LengthFilter(128))
+        }
+    }
+
+    private fun targetPasswordInput(): EditText {
+        return menuPasswordEditText(
+            targetSyncPassword,
+            "Target Password",
+            enabled = true
+        )
+    }
+
+    private fun accessTokenInput(): EditText {
+        return menuPasswordEditText(
+            accessToken,
+            "可选，服务端要求时填写",
+            enabled = remoteEnabled
+        )
+    }
+
+    private fun menuPasswordEditText(
+        value: String,
+        placeholder: String,
+        enabled: Boolean = remoteEnabled
+    ): EditText {
+        return menuEditText(
+            value,
+            placeholder,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            enabled
+        ).apply {
+            attachPasswordVisibilityToggle(this)
+        }
+    }
+
+    private fun menuEditText(
+        value: String,
+        placeholder: String,
+        inputKind: Int,
+        enabled: Boolean = remoteEnabled
+    ): EditText {
+        return EditText(this).apply {
+            setText(value)
+            hint = placeholder
+            setSingleLine(true)
+            textSize = 15f
+            setTextColor(primaryTextColor())
+            setHintTextColor(mutedTextColor())
+            inputType = inputKind
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            minHeight = dp(52)
+            background = roundedStrokeBackground(menuItemColor(), dp(12).toFloat(), subtleBorderColor())
+            setPadding(dp(14), 0, dp(14), 0)
+            isEnabled = enabled
+            alpha = if (enabled) 1f else 0.62f
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    saveMenuServerInputs()
+                    hideKeyboard()
+                    true
+                } else {
+                    false
+                }
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus) saveMenuServerInputs()
+            }
+        }
+    }
+
+    private fun attachPasswordVisibilityToggle(input: EditText) {
+        var visible = false
+
+        fun applyVisibility() {
+            input.inputType = InputType.TYPE_CLASS_TEXT or if (visible) {
+                InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            } else {
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            }
+            input.typeface = Typeface.DEFAULT
+            input.setSelection(input.text?.length ?: 0)
+            input.setCompoundDrawablesWithIntrinsicBounds(
+                0,
+                0,
+                if (visible) R.drawable.ic_visibility_off else R.drawable.ic_visibility,
+                0
+            )
+            input.compoundDrawablePadding = dp(10)
+            input.compoundDrawables[2]?.setTint(mutedTextColor())
+        }
+
+        applyVisibility()
+        input.setOnTouchListener { view, event ->
+            if (event.action != MotionEvent.ACTION_UP || !input.isEnabled) return@setOnTouchListener false
+            val icon = input.compoundDrawables[2] ?: return@setOnTouchListener false
+            val iconWidth = icon.intrinsicWidth.coerceAtLeast(dp(24))
+            val iconStart = input.width - input.paddingRight - iconWidth - dp(10)
+            if (event.x < iconStart) return@setOnTouchListener false
+
+            visible = !visible
+            applyVisibility()
+            view.performClick()
+            true
+        }
+    }
+
+    private fun menuActions(vararg actions: View): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(4), 0, dp(4))
+            actions.forEachIndexed { index, view ->
+                addView(view, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                    if (index > 0) leftMargin = dp(8)
+                })
+            }
+        }
+    }
+
+    private fun menuAction(textValue: String, selected: Boolean = false, action: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = textValue
+            setTextColor(if (selected) Color.WHITE else primaryTextColor())
+            textSize = 14f
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minHeight = dp(42)
+            setPadding(dp(10), 0, dp(10), 0)
+            background = roundedStrokeBackground(
+                if (selected) accentColor() else menuItemColor(),
+                dp(11).toFloat(),
+                if (selected) accentColor() else subtleBorderColor()
+            )
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { action() }
+        }
+    }
+
+    private fun menuFooter(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), 0, dp(18), dp(14))
+            addView(View(this@MainActivity).apply {
+                setBackgroundColor(subtleBorderColor())
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                bottomMargin = dp(10)
+            })
+
+            val row = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row.addView(ImageButton(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_github)
+                clearColorFilter()
+                background = roundedStrokeBackground(menuItemColor(), dp(10).toFloat(), subtleBorderColor())
+                contentDescription = "GitHub"
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setOnClickListener { openUrl("https://github.com/wjxjmj/syncinput") }
+            }, LinearLayout.LayoutParams(dp(40), dp(40)))
+
+            row.addView(TextView(this@MainActivity).apply {
+                text = "v${appVersionName()}"
+                setTextColor(mutedTextColor())
+                textSize = 13f
+                gravity = Gravity.CENTER_VERTICAL
+                maxLines = 1
+            }, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                leftMargin = dp(12)
+                rightMargin = dp(12)
+            })
+
+            row.addView(menuAction("检查更新") {
+                openUrl("https://github.com/wjxjmj/syncinput/releases")
+            }, LinearLayout.LayoutParams(dp(112), dp(38)))
+            addView(row, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun appVersionName(): String {
+        return runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: "0.0.0"
+        }.getOrDefault("0.0.0")
+    }
+
+    private fun menuDivider(): View {
+        return View(this).apply {
+            setBackgroundColor(subtleBorderColor())
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(1)
+            ).apply {
+                topMargin = dp(10)
+                bottomMargin = dp(4)
+            }
+        }
+    }
+
+    private fun saveMenuServerInputs() {
+        val hostInput = menuHostInput ?: return
+        val portInput = menuPortInput ?: return
+        val localIdInput = menuLocalIdInput ?: return
+        val localPasswordInput = menuLocalPasswordInput ?: return
+        val targetIdInput = menuTargetIdInput ?: return
+        val targetPasswordInput = menuTargetPasswordInput ?: return
+        val tokenInput = menuTokenInput ?: return
+        saveServerInputs(
+            hostInput.text?.toString().orEmpty(),
+            portInput.text?.toString().orEmpty(),
+            localIdInput.text?.toString().orEmpty(),
+            localPasswordInput.text?.toString().orEmpty(),
+            targetIdInput.text?.toString().orEmpty(),
+            targetPasswordInput.text?.toString().orEmpty(),
+            tokenInput.text?.toString().orEmpty(),
+            hostInput,
+            portInput,
+            localIdInput,
+            localPasswordInput,
+            targetIdInput,
+            targetPasswordInput
+        )
+    }
+
+    private fun saveServerInputs(
+        hostRaw: String,
+        portRaw: String,
+        localIdRaw: String,
+        localPasswordRaw: String,
+        targetIdRaw: String,
+        targetPasswordRaw: String,
+        tokenRaw: String,
+        hostInput: EditText? = null,
+        portInput: EditText? = null,
+        localIdInput: EditText? = null,
+        localPasswordInput: EditText? = null,
+        targetIdInput: EditText? = null,
+        targetPasswordInput: EditText? = null
+    ) {
+        val host = hostRaw.trim()
+        val port = portRaw.trim()
+        if (!saveRoomCredentials(
+                localIdRaw,
+                localPasswordRaw,
+                targetIdRaw,
+                targetPasswordRaw,
+                localIdInput,
+                localPasswordInput,
+                targetIdInput,
+                targetPasswordInput
+            )
+        ) {
+            return
+        }
+        accessToken = tokenRaw.trim()
+        prefs.edit().putString(KEY_ACCESS_TOKEN, accessToken).apply()
+
+        if (host.isBlank()) {
+            serverUrl = ""
+            prefs.edit()
+                .remove(KEY_SERVER_URL)
+                .putBoolean(KEY_REMOTE_ENABLED, remoteEnabled)
+                .apply()
+            subtitleText.text = subtitleLabel()
+            setStatusMessage(statusLabel())
+            return
+        }
+
+        if (port.isNotBlank()) {
+            val portNumber = port.toIntOrNull()
+            if (portNumber == null || portNumber !in 1..65535) {
+                setStatusMessage("端口无效")
+                return
+            }
+        }
+
+        val parsed = if (host.contains("://") || host.contains("/")) {
+            parseServer(host)
+        } else {
+            parseServer("http://$host${if (port.isNotBlank()) ":$port" else ""}")
+        }
+        if (parsed == null) {
+            setStatusMessage("服务器地址无效")
+            return
+        }
+
+        serverUrl = parsed.url
+        remoteEnabled = true
+        prefs.edit()
+            .putString(KEY_SERVER_URL, serverUrl)
+            .putString(KEY_ACCESS_TOKEN, accessToken)
+            .putBoolean(KEY_REMOTE_ENABLED, true)
+            .apply()
+
+        if (hostInput != null && hostInput.text?.toString() != parsed.host) {
+            hostInput.setText(parsed.host)
+            hostInput.setSelection(hostInput.text?.length ?: 0)
+        }
+        if (portInput != null && portInput.text?.toString() != parsed.port) {
+            portInput.setText(parsed.port)
+            portInput.setSelection(portInput.text?.length ?: 0)
+        }
+        subtitleText.text = subtitleLabel()
+        setStatusMessage(statusLabel())
+        startTucaoCycle(false)
+        connectSync()
+    }
+
+    private fun saveRoomCredentials(
+        localIdRaw: String,
+        localPasswordRaw: String,
+        targetIdRaw: String,
+        targetPasswordRaw: String,
+        localIdInput: EditText? = null,
+        localPasswordInput: EditText? = null,
+        targetIdInput: EditText? = null,
+        targetPasswordInput: EditText? = null
+    ): Boolean {
+        val normalizedLocalId = normalizeRoomId(localIdRaw)
+        if (normalizedLocalId == null) {
+            setStatusMessage("Local ID invalid")
+            return false
+        }
+        val normalizedLocalPassword = localPasswordRaw.trim()
+        if (normalizedLocalPassword.isEmpty()) {
+            setStatusMessage("Local password required")
+            return false
+        }
+
+        val targetIdTrimmed = targetIdRaw.trim()
+        val normalizedTargetId = if (targetIdTrimmed.isEmpty()) "" else normalizeRoomId(targetIdTrimmed)
+        if (normalizedTargetId == null) {
+            setStatusMessage("Target ID invalid")
+            return false
+        }
+        val normalizedTargetPassword = targetPasswordRaw.trim()
+        if (normalizedTargetId.isNotEmpty() && normalizedTargetPassword.isEmpty()) {
+            setStatusMessage("Target password required")
+            return false
+        }
+
+        localSyncId = normalizedLocalId
+        localSyncPassword = normalizedLocalPassword
+        targetSyncId = normalizedTargetId
+        targetSyncPassword = if (targetSyncId.isEmpty()) "" else normalizedTargetPassword
+        prefs.edit()
+            .putString(KEY_ROOM_ID, localSyncId)
+            .putString(KEY_ROOM_PASSWORD, localSyncPassword)
+            .putString(KEY_TARGET_ROOM_ID, targetSyncId)
+            .putString(KEY_TARGET_ROOM_PASSWORD, targetSyncPassword)
+            .apply()
+        syncCredentialInput(localIdInput, localSyncId)
+        syncCredentialInput(localPasswordInput, localSyncPassword)
+        syncCredentialInput(targetIdInput, targetSyncId)
+        syncCredentialInput(targetPasswordInput, targetSyncPassword)
+        return true
+    }
+
+    private fun syncCredentialInput(input: EditText?, value: String) {
+        if (input != null && input.text?.toString() != value) {
+            input.setText(value)
+            input.setSelection(input.text?.length ?: 0)
+        }
+    }
+
+    private fun clearServer(
+        hostInput: EditText? = null,
+        portInput: EditText? = null,
+        tokenInput: EditText? = null
+    ) {
+        serverUrl = ""
+        remoteEnabled = false
+        accessToken = ""
+        prefs.edit()
+            .remove(KEY_SERVER_URL)
+            .remove(KEY_ACCESS_TOKEN)
+            .putBoolean(KEY_REMOTE_ENABLED, false)
+            .apply()
+        hostInput?.setText("")
+        portInput?.setText("")
+        tokenInput?.setText("")
+        setRemoteControlsEnabled(false, hostInput, portInput, tokenInput)
+        subtitleText.text = subtitleLabel()
+        setStatusMessage(statusLabel())
+        startTucaoCycle(false)
+        disconnectSync()
+    }
+
+    private fun clearTargetCredentials(
+        targetIdInput: EditText? = null,
+        targetPasswordInput: EditText? = null
+    ) {
+        targetSyncId = ""
+        targetSyncPassword = ""
+        prefs.edit()
+            .remove(KEY_TARGET_ROOM_ID)
+            .remove(KEY_TARGET_ROOM_PASSWORD)
+            .apply()
+        targetIdInput?.setText("")
+        targetPasswordInput?.setText("")
+        setStatusMessage("Target cleared")
+        if (remoteEnabled && serverUrl.isNotBlank()) {
+            connectSync()
+        }
+    }
+
+    private fun setRemoteControlsEnabled(enabled: Boolean, vararg controls: EditText?) {
+        controls.forEach { control ->
+            control?.isEnabled = enabled
+            control?.alpha = if (enabled) 1f else 0.52f
+        }
+    }
+
+    private fun openUrl(url: String) {
+        dismissMenuPanel {
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            }
+        }
+    }
+
+    private fun applyEditorFont() {
+        if (!::editor.isInitialized) return
+        editor.textSize = editorFontSize
+        editor.typeface = typefaceFor(editorFontFamily)
+    }
+
+    private fun typefaceFor(value: String): Typeface {
+        return when (value) {
+            FONT_SERIF -> Typeface.SERIF
+            FONT_MONO -> Typeface.MONOSPACE
+            else -> Typeface.DEFAULT
+        }
+    }
+
+    private fun toggleColorMode() {
+        darkMode = !darkMode
+        prefs.edit().putBoolean(KEY_DARK_MODE, darkMode).apply()
+        configureWindow(window)
+        root.setBackgroundColor(pageColor())
+        inputPanel.background = panelBackground(if (expanded) 0f else dp(30).toFloat())
+        dismissMenuPanel(animated = false)
+        if (::themeButton.isInitialized) themeButton.setImageResource(themeIcon())
+        editor.setTextColor(primaryTextColor())
+        editor.setHintTextColor(mutedTextColor())
+        titleText.setTextColor(primaryTextColor())
+        subtitleText.setTextColor(mutedTextColor())
+        welcomeTitle.setTextColor(primaryTextColor())
+        welcomeSubtitle.setTextColor(mutedTextColor())
+        statusText.setTextColor(Color.rgb(250, 127, 81))
+        tintImageButtons(root, primaryTextColor())
+        if (::themeButton.isInitialized) themeButton.clearColorFilter()
+    }
+
+    private fun expandInput() {
+        if (expanded || root.height == 0) return
+        expanded = true
+        animatePanel(root.height, 0f)
+        showKeyboard()
+    }
+
+    private fun collapseInput() {
+        if (!expanded) return
+        expanded = false
+        editor.clearFocus()
+        hideKeyboard()
+        animatePanel(collapsedHeight, dp(30).toFloat())
+    }
+
+    private fun animatePanel(targetHeight: Int, targetRadius: Float) {
+        panelAnimator?.cancel()
+        val params = inputPanel.layoutParams as FrameLayout.LayoutParams
+        val startHeight = inputPanel.height.takeIf { it > 0 } ?: params.height
+        val startRadius = if (expanded) dp(30).toFloat() else 0f
+
+        panelAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 320
+            interpolator = DecelerateInterpolator(1.6f)
+            addUpdateListener { animator ->
+                val t = animator.animatedValue as Float
+                params.height = lerp(startHeight.toFloat(), targetHeight.toFloat(), t).toInt()
+                inputPanel.layoutParams = params
+                inputPanel.background = panelBackground(lerp(startRadius, targetRadius, t))
+                welcome.alpha = if (expanded) 1f - t else t
+                welcome.translationY = if (expanded) -dp(28) * t else -dp(28) * (1f - t)
+                header.alpha = if (expanded) 1f - t else t
+            }
+            start()
+        }
+    }
+
+    private fun panelBackground(radius: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(panelColor())
+            cornerRadii = floatArrayOf(radius, radius, radius, radius, 0f, 0f, 0f, 0f)
+        }
+    }
+
+    private fun roundedBackground(color: Int, radius: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radius
+        }
+    }
+
+    private fun drawerBackground(color: Int, radius: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadii = floatArrayOf(0f, 0f, radius, radius, radius, radius, 0f, 0f)
+        }
+    }
+
+    private fun roundedStrokeBackground(color: Int, radius: Float, strokeColor: Int): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = radius
+            setStroke(dp(1), strokeColor)
+        }
+    }
+
+    private fun tintImageButtons(view: View, color: Int) {
+        if (::themeButton.isInitialized && view === themeButton) return
+        if (view is ImageButton) view.setColorFilter(color)
+        if (view is ViewGroup) {
+            for (index in 0 until view.childCount) {
+                tintImageButtons(view.getChildAt(index), color)
+            }
+        }
+    }
+
+    private fun pageColor(): Int {
+        return if (darkMode) Color.rgb(0, 0, 0) else Color.rgb(250, 250, 250)
+    }
+
+    private fun panelColor(): Int {
+        return if (darkMode) Color.rgb(12, 12, 14) else Color.rgb(245, 245, 247)
+    }
+
+    private fun menuColor(): Int {
+        return if (darkMode) Color.rgb(24, 24, 28) else Color.rgb(255, 255, 255)
+    }
+
+    private fun menuItemColor(): Int {
+        return if (darkMode) Color.rgb(36, 36, 40) else Color.rgb(245, 245, 247)
+    }
+
+    private fun subtleBorderColor(): Int {
+        return if (darkMode) Color.rgb(54, 54, 60) else Color.rgb(226, 226, 232)
+    }
+
+    private fun accentColor(): Int {
+        return Color.rgb(250, 127, 81)
+    }
+
+    private fun primaryTextColor(): Int {
+        return if (darkMode) Color.rgb(224, 224, 224) else Color.rgb(30, 30, 30)
+    }
+
+    private fun mutedTextColor(): Int {
+        return if (darkMode) Color.rgb(86, 86, 86) else Color.rgb(172, 172, 172)
+    }
+
+    private fun showKeyboard() {
+        editor.post {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+                .showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun hideKeyboard() {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(editor.windowToken, 0)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && handleBackKey(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun handleBackKey(event: KeyEvent? = null): Boolean {
+        if (!expanded) return false
+        if (event == null || event.action == KeyEvent.ACTION_UP) {
+            collapseInput()
+        }
+        return true
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!handleBackKey()) super.onBackPressed()
+    }
+
+    override fun onDestroy() {
+        disconnectSync()
+        if (::root.isInitialized) root.removeCallbacks(tucaoTicker)
+        super.onDestroy()
+    }
+
+    private fun dp(value: Int): Int {
+        return (value * resources.displayMetrics.density + 0.5f).toInt()
+    }
+
+    private fun lerp(start: Float, end: Float, t: Float): Float {
+        return start + (end - start) * t
+    }
+
+    private class BackAwareEditText(
+        context: Context,
+        private val onBackKey: (KeyEvent) -> Boolean
+    ) : EditText(context) {
+        override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+            if (keyCode == KeyEvent.KEYCODE_BACK && onBackKey(event)) {
+                return true
+            }
+            return super.onKeyPreIme(keyCode, event)
+        }
+    }
+
+    private data class ParsedServer(
+        val url: String,
+        val host: String,
+        val port: String,
+        val token: String?,
+        val roomId: String?,
+        val roomPassword: String?
+    )
+
+    private enum class SyncProtocol {
+        UNKNOWN,
+        REMOTE,
+        LEGACY
+    }
+
+    private companion object {
+        const val TAG = "SyncInput"
+        const val PREFS_NAME = "syncinput"
+        const val KEY_SERVER_URL = "serverUrl"
+        const val KEY_ACCESS_TOKEN = "accessToken"
+        const val KEY_ROOM_ID = "roomId"
+        const val KEY_ROOM_PASSWORD = "roomPassword"
+        const val KEY_TARGET_ROOM_ID = "targetRoomId"
+        const val KEY_TARGET_ROOM_PASSWORD = "targetRoomPassword"
+        const val KEY_DEVICE_ID = "deviceId"
+        const val KEY_REMOTE_ENABLED = "remoteEnabled"
+        const val KEY_DARK_MODE = "darkMode"
+        const val KEY_FONT_SIZE = "fontSize"
+        const val KEY_FONT_FAMILY = "fontFamily"
+        const val FONT_DEFAULT = "default"
+        const val FONT_SERIF = "serif"
+        const val FONT_MONO = "mono"
+        const val DEFAULT_FONT_SIZE = 21f
+        const val DEFAULT_ROOM_ID = "default"
+        const val SYNC_DEBOUNCE_MS = 200L
+        const val RECONNECT_DELAY_MS = 2000L
+        const val MENU_ANIM_MS = 240L
+        const val SECTION_ANIM_MS = 180L
+        val SUPPORTED_SCHEMES = setOf("http", "https", "ws", "wss")
+        val NO_SERVER_MSGS = arrayOf(
+            "点左上角扫一扫，扫 Win 客户端二维码即可连接",
+            "还没有服务器地址，先扫个码吧",
+            "同一套输入框，先把电脑和手机接上线",
+            "服务器未配置，吐槽栏暂时只能吐槽配置",
+            "远程服务器没填，手机还不知道往哪同步",
+            "IP 和端口分开填，别把整串地址塞进一个框",
+            "Token 是可选的，服务端要求时再填",
+            "准备好了，等你扫一下二维码"
+        )
+        val TYPING_MSGS = arrayOf(
+            "收到，正在准备同步",
+            "你打字，我盯着",
+            "输入变化已捕获",
+            "别急，内容正在路上",
+            "这一串字看起来有点东西",
+            "同步输入框已进入工作状态",
+            "继续打，吐槽栏在看",
+            "手机端输入中"
+        )
+        val IDLE_MSGS = arrayOf(
+            "就绪，等待输入...",
+            "输入框空着，吐槽栏也有点无聊",
+            "服务器已配置，等一段文字出发",
+            "可以开始输入了",
+            "安静得像刚启动的输入框",
+            "准备同步，等你动手",
+            "当前没有内容变化",
+            "SyncInput 待命中"
+        )
+        val AFTER_TYPING_MSGS = arrayOf(
+            "停下来了？我先记着",
+            "内容已更新，继续也行",
+            "这一版文字先放在这里",
+            "同步状态看起来不错",
+            "如果对面在线，它应该也看到了",
+            "输入暂歇，吐槽继续",
+            "不错，已经有内容了",
+            "等下一次修改"
+        )
     }
 }

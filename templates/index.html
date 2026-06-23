@@ -146,6 +146,18 @@
   .settings-panel input[type="number"]:focus {
     border-color: var(--accent); outline: none;
   }
+  .settings-panel input[type="text"],
+  .settings-panel input[type="password"] {
+    width: 156px; max-width: 48vw; padding: 4px 8px;
+    background: var(--editor-bg); color: var(--text);
+    border: 1px solid var(--btn-hover); border-radius: 6px;
+    font-size: 12px;
+    transition: border-color 0.2s;
+  }
+  .settings-panel input[type="text"]:focus,
+  .settings-panel input[type="password"]:focus {
+    border-color: var(--accent); outline: none;
+  }
   .settings-panel select {
     padding: 4px 6px;
     background: var(--editor-bg); color: var(--text);
@@ -310,6 +322,12 @@
       <div class="row"><span>最小化到托盘</span><input type="checkbox" id="set-close-tray"></div>
       <div class="row"><span>主题色</span><span><input type="color" id="set-accent" value="#FA7F51" style="width:32px;height:22px;border:none;border-radius:4px;cursor:pointer;"></span></div>
       <hr>
+      <div class="row"><span>远程服务器</span><input type="checkbox" id="set-remote-enabled"></div>
+      <div class="row"><span>服务器地址</span><input type="text" id="set-remote-server" placeholder="server.example:8787"></div>
+      <div class="row"><span>ID</span><input type="text" id="set-sync-id" placeholder="auto"></div>
+      <div class="row"><span>Password</span><input type="password" id="set-sync-password" placeholder="auto"></div>
+      <div class="row"><span>Token</span><input type="password" id="set-remote-token" placeholder="optional"></div>
+      <hr>
       <div class="row"><a href="#" id="gh-link">GitHub</a></div>
       <div class="row"><a href="#" id="check-update">检查更新</a></div>
     </div>
@@ -322,7 +340,7 @@
 
 <div class="overlay hidden" id="overlay">
   <div class="qr-card">
-    <img src="/qr" width="240" height="240" alt="QR">
+    <img id="qr-img" src="/qr" width="240" height="240" alt="QR">
     <p id="qr-url"></p>
     <p class="qr-hint">手机扫描二维码即可连接</p>
   </div>
@@ -334,11 +352,24 @@ const dotServer = document.getElementById("dot-server");
 const dotPhone = document.getElementById("dot-phone");
 const txtPhone = document.getElementById("txt-phone");
 const txtIp = document.getElementById("txt-ip");
+const ipWrap = document.getElementById("ip-wrap");
 const themeBtn = document.getElementById("theme-btn");
 
 let syncing = false;
 let debounceTimer = null;
 let ws = null;
+let wsProtocol = "legacy";
+let remoteRev = 0;
+let syncSeq = 0;
+let remoteLastErrorAt = 0;
+let deviceId = localStorage.getItem("deviceId");
+if (!deviceId) {
+  const randomId = globalThis.crypto && globalThis.crypto.randomUUID
+    ? globalThis.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  deviceId = `win-${randomId}`;
+  localStorage.setItem("deviceId", deviceId);
+}
 
 // safe IPC wrapper — window.ipc only exists in wry WebView
 const sendIpc = (msg) => { if (window.ipc) window.ipc.postMessage(msg); };
@@ -348,12 +379,9 @@ if (!window.ipc) {
   document.getElementById("title-bar").style.display = "none";
 }
 
-// show local IP in title bar
-txtIp.textContent = "__SYNCINPUT_IP__";
-
-
 // load config injected by server
 const CONFIG = __SYNCINPUT_CONFIG__;
+const LOCAL_SERVER = "__SYNCINPUT_IP__";
 
 // settings menu
 const menuBtn = document.getElementById("menu-btn");
@@ -363,6 +391,11 @@ const setFontFamily = document.getElementById("set-font-family");
 const setAutoStart = document.getElementById("set-auto-start");
 const setCloseTray = document.getElementById("set-close-tray");
 const setAccent = document.getElementById("set-accent");
+const setRemoteEnabled = document.getElementById("set-remote-enabled");
+const setRemoteServer = document.getElementById("set-remote-server");
+const setRemoteToken = document.getElementById("set-remote-token");
+const setSyncId = document.getElementById("set-sync-id");
+const setSyncPassword = document.getElementById("set-sync-password");
 
 menuBtn.onclick = (e) => {
   e.stopPropagation();
@@ -392,6 +425,75 @@ function initSetting(key, el, apply, cfgVal) {
 // apply initial config
 initSetting("fontSize", setFontSize, v => document.documentElement.style.setProperty("--font-size", v + "px"), String(CONFIG.font_size));
 initSetting("fontFamily", setFontFamily, v => document.documentElement.style.setProperty("--font-family", v || "inherit"), CONFIG.font_family);
+
+function displayServer(server) {
+  const value = (server || "").trim();
+  if (!value) return "远程未设置";
+  try {
+    const url = new URL(value.includes("://") ? value : `ws://${value}`);
+    return url.host || value;
+  } catch {
+    return value.replace(/^wss?:\/\//, "").replace(/^https?:\/\//, "").split("/")[0] || value;
+  }
+}
+
+function normalizeSyncId(value) {
+  const normalized = (value || "").trim();
+  return /^[A-Za-z0-9_-]{1,128}$/.test(normalized) ? normalized : "";
+}
+
+function updateServerDisplay() {
+  if (setRemoteEnabled.checked) {
+    txtIp.textContent = displayServer(setRemoteServer.value);
+    ipWrap.title = "远程服务器";
+  } else {
+    txtIp.textContent = LOCAL_SERVER;
+    ipWrap.title = "点击显示二维码";
+  }
+}
+
+const storedRemoteEnabled = localStorage.getItem("remoteEnabled");
+const storedRemoteServer = localStorage.getItem("remoteServer");
+const storedRemoteToken = localStorage.getItem("remoteToken");
+const storedSyncId = localStorage.getItem("syncId");
+const storedSyncPassword = localStorage.getItem("syncPassword");
+setRemoteEnabled.checked = storedRemoteEnabled !== null ? storedRemoteEnabled === "true" : Boolean(CONFIG.remote_enabled);
+setRemoteServer.value = storedRemoteServer !== null ? storedRemoteServer : (CONFIG.remote_server || "");
+setRemoteToken.value = storedRemoteToken !== null && storedRemoteToken !== "" ? storedRemoteToken : (CONFIG.remote_token || "");
+setSyncId.value = storedSyncId !== null ? storedSyncId : (CONFIG.sync_id || "");
+setSyncPassword.value = storedSyncPassword !== null ? storedSyncPassword : (CONFIG.sync_password || "");
+setRemoteServer.disabled = !setRemoteEnabled.checked;
+setRemoteToken.disabled = !setRemoteEnabled.checked;
+setRemoteEnabled.onchange = () => {
+  setRemoteServer.disabled = !setRemoteEnabled.checked;
+  setRemoteToken.disabled = !setRemoteEnabled.checked;
+  saveSetting("remoteEnabled", String(setRemoteEnabled.checked));
+  updateServerDisplay();
+  reconnect();
+};
+setRemoteServer.onchange = () => {
+  setRemoteServer.value = setRemoteServer.value.trim();
+  saveSetting("remoteServer", setRemoteServer.value);
+  updateServerDisplay();
+  reconnect();
+};
+setRemoteServer.oninput = updateServerDisplay;
+setRemoteToken.onchange = () => {
+  setRemoteToken.value = setRemoteToken.value.trim();
+  saveSetting("remoteToken", setRemoteToken.value);
+  reconnect();
+};
+setSyncId.onchange = () => {
+  setSyncId.value = normalizeSyncId(setSyncId.value) || (CONFIG.sync_id || "default");
+  saveSetting("syncId", setSyncId.value);
+  reconnect();
+};
+setSyncPassword.onchange = () => {
+  setSyncPassword.value = setSyncPassword.value.trim() || (CONFIG.sync_password || "");
+  saveSetting("syncPassword", setSyncPassword.value);
+  reconnect();
+};
+updateServerDisplay();
 
 // auto-start
 setAutoStart.checked = CONFIG.auto_start;
@@ -782,7 +884,7 @@ btnChat.onclick = () => {
   setChatMode(next);
   const msg = JSON.stringify({ type: "mode", mode: next ? "chat" : "sync" });
   console.log("[send mode]", msg);
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (wsProtocol === "legacy" && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(msg);
   }
 };
@@ -802,7 +904,7 @@ function sendChat() {
   addBubble(text, "right");
   sendIpc(`copy:${editor.textContent.trim()}`);
   copyToClipboard(editor.textContent.trim());
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (wsProtocol === "legacy" && ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify({ type: "chat", data: text }));
   }
   editor.innerHTML = "";
@@ -827,31 +929,162 @@ document.getElementById("title-bar").addEventListener("dblclick", e => {
 });
 
 // QR code overlay
-const ipWrap = document.getElementById("ip-wrap");
-ipWrap.title = "点击显示二维码";
 ipWrap.onclick = (e) => {
   e.stopPropagation();
-  document.getElementById("qr-url").textContent = txtIp.textContent;
+  document.getElementById("qr-img").src = `/qr?t=${Date.now()}`;
+  document.getElementById("qr-url").textContent = remoteEnabledNow()
+    ? `${txtIp.textContent} / ID ${setSyncId.value}`
+    : txtIp.textContent;
   document.getElementById("overlay").classList.remove("hidden");
 };
 document.getElementById("overlay").onclick = e => {
   if (e.target === e.currentTarget) e.currentTarget.classList.add("hidden");
 };
 
-function connect() {
-  ws = new WebSocket(`ws://${location.host}/ws`);
+function remoteEnabledNow() {
+  return setRemoteEnabled.checked && setRemoteServer.value.trim() !== "";
+}
 
-  ws.onopen = () => { dotServer.className = "dot on"; };
+function remoteWsUrl(server) {
+  const raw = server.trim();
+  const url = new URL(raw.includes("://") ? raw : `http://${raw}`);
+  url.protocol = url.protocol === "https:" || url.protocol === "wss:" ? "wss:" : "ws:";
+  if (!url.pathname || url.pathname === "/") url.pathname = "/ws";
+  url.search = "";
+  return url.toString();
+}
+
+function reconnect() {
+  if (ws) {
+    ws.onclose = null;
+    try { ws.close(); } catch {}
+    ws = null;
+  }
+  dotServer.className = "dot";
+  dotPhone.className = "dot";
+  setTimeout(connect, 80);
+}
+
+function sendRemoteHello() {
+  const hello = {
+    type: "client.hello",
+    v: 1,
+    room_id: normalizeSyncId(setSyncId.value) || "default",
+    room_password: setSyncPassword.value.trim(),
+    device_id: deviceId,
+    device_name: "Windows",
+    capabilities: { compression: ["none"], patch: false, assets: true }
+  };
+  if (setRemoteToken.value.trim()) hello.token = setRemoteToken.value.trim();
+  ws.send(JSON.stringify(hello));
+}
+
+function applyRemotePayload(payload) {
+  if (!payload || chatMode) return;
+  syncing = true;
+  if (payload.kind === "html") {
+    editor.innerHTML = payload.html || "";
+  } else {
+    editor.textContent = payload.text || "";
+  }
+  syncing = false;
+  autoCopyState();
+}
+
+function handleRemoteMessage(msg) {
+  if (msg.type === "server.hello") {
+    remoteRev = msg.rev || 0;
+    updateRemotePresence(Array.isArray(msg.peers) ? msg.peers.length : 1);
+  } else if (msg.type === "state") {
+    remoteRev = msg.rev || remoteRev;
+    applyRemotePayload(msg.payload);
+  } else if (msg.type === "remote.edit") {
+    remoteRev = msg.rev || remoteRev;
+    applyRemotePayload(msg.payload);
+  } else if (msg.type === "ack") {
+    remoteRev = msg.rev || remoteRev;
+  } else if (msg.type === "conflict") {
+    remoteRev = msg.current_rev || remoteRev;
+    applyRemotePayload(msg.payload);
+  } else if (msg.type === "presence") {
+    updateRemotePresence(msg.count || 1);
+  } else if (msg.type === "error") {
+    showRemoteError(msg.code || "error", msg.message || "");
+  }
+}
+
+function showRemoteError(code, message) {
+  remoteLastErrorAt = Date.now();
+  dotPhone.className = "dot";
+  if (code === "unauthorized") {
+    txtPhone.textContent = "Token 错误";
+  } else if (code === "bad_hello" && /password/i.test(message)) {
+    txtPhone.textContent = "密码错误";
+  } else if (code === "bad_hello") {
+    txtPhone.textContent = "认证失败";
+  } else {
+    txtPhone.textContent = "远程错误";
+  }
+  stopIdleTease();
+  stopNoPhoneCycle();
+  copyStatus.textContent = `${code}: ${message}`;
+}
+
+function updateRemotePresence(count) {
+  if (count >= 2) {
+    dotPhone.className = "dot on";
+    txtPhone.textContent = "手机已连接";
+    stopNoPhoneCycle();
+    startIdleTease();
+    document.getElementById("overlay").classList.add("hidden");
+  } else {
+    dotPhone.className = "dot";
+    txtPhone.textContent = "等待手机";
+    stopIdleTease();
+    if (!noPhoneTimer) {
+      copyStatus.textContent = noPhoneMsgs[0];
+      startNoPhoneCycle();
+    }
+  }
+}
+
+function connect() {
+  wsProtocol = remoteEnabledNow() ? "remote" : "legacy";
+  remoteRev = 0;
+  let wsUrl = `ws://${location.host}/ws`;
+  if (wsProtocol === "remote") {
+    try {
+      wsUrl = remoteWsUrl(setRemoteServer.value);
+    } catch {
+      wsProtocol = "legacy";
+      copyStatus.textContent = "remote server invalid";
+    }
+  }
+  ws = new WebSocket(wsUrl);
+
+  ws.onopen = () => {
+    dotServer.className = "dot on";
+    if (wsProtocol === "remote") {
+      txtPhone.textContent = "认证中";
+      sendRemoteHello();
+    }
+  };
 
   ws.onclose = () => {
     dotServer.className = "dot";
     dotPhone.className = "dot";
-    txtPhone.textContent = "已断开";
+    if (!(wsProtocol === "remote" && Date.now() - remoteLastErrorAt < 5000)) {
+      txtPhone.textContent = "已断开";
+    }
     setTimeout(connect, 2000);
   };
 
   ws.onmessage = e => {
     const msg = JSON.parse(e.data);
+    if (wsProtocol === "remote") {
+      handleRemoteMessage(msg);
+      return;
+    }
     if (msg.type === "content" && !chatMode) {
       syncing = true;
       editor.innerHTML = msg.data;
@@ -883,9 +1116,25 @@ function connect() {
 }
 
 function sendSync() {
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "content", data: editor.innerHTML }));
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (wsProtocol === "remote") {
+    syncSeq += 1;
+    ws.send(JSON.stringify({
+      type: "edit.full",
+      v: 1,
+      room_id: normalizeSyncId(setSyncId.value) || "default",
+      device_id: deviceId,
+      seq: syncSeq,
+      base_rev: remoteRev,
+      payload: {
+        kind: "html",
+        html: editor.innerHTML,
+        text: editor.textContent
+      }
+    }));
+    return;
   }
+  ws.send(JSON.stringify({ type: "content", data: editor.innerHTML }));
 }
 
 editor.addEventListener("keyup", () => {

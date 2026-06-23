@@ -1,0 +1,214 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const PROTOCOL_VERSION: u16 = 1;
+pub const DEFAULT_PAYLOAD: &str = r#"{"kind":"text","text":""}"#;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClientCapabilities {
+    #[serde(default)]
+    pub compression: Vec<String>,
+    #[serde(default)]
+    pub patch: bool,
+    #[serde(default)]
+    pub assets: bool,
+}
+
+impl ClientCapabilities {
+    pub fn supports_zstd(&self) -> bool {
+        self.compression.iter().any(|item| item == "zstd")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientHello {
+    #[serde(default = "default_version")]
+    pub v: u16,
+    pub room_id: String,
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub room_password: Option<String>,
+    #[serde(default)]
+    pub capabilities: ClientCapabilities,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditFull {
+    #[serde(default = "default_version")]
+    pub v: u16,
+    #[serde(default)]
+    pub room_id: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    pub base_rev: u64,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum ClientMessage {
+    #[serde(rename = "client.hello")]
+    ClientHello(ClientHello),
+    #[serde(rename = "edit.full")]
+    EditFull(EditFull),
+    #[serde(rename = "state.get")]
+    StateGet {
+        #[serde(default)]
+        seq: Option<u64>,
+    },
+    #[serde(rename = "ping")]
+    Ping {
+        #[serde(default)]
+        ts: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Peer {
+    pub device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServerLimits {
+    pub max_message_bytes: usize,
+    pub max_document_bytes: usize,
+    pub max_asset_bytes: usize,
+    pub compression_min_bytes: usize,
+}
+
+pub fn default_payload() -> Value {
+    serde_json::from_str(DEFAULT_PAYLOAD).expect("default payload is valid json")
+}
+
+pub fn server_hello(
+    server_id: &str,
+    client_id: u64,
+    room_id: &str,
+    rev: u64,
+    peers: Vec<Peer>,
+    limits: &ServerLimits,
+) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "server.hello",
+        "server_id": server_id,
+        "client_id": client_id,
+        "room_id": room_id,
+        "rev": rev,
+        "peers": peers,
+        "capabilities": {
+            "compression": ["none", "zstd"],
+            "compression_min_bytes": limits.compression_min_bytes,
+            "patch": false,
+            "assets": true,
+            "max_message_bytes": limits.max_message_bytes,
+            "max_document_bytes": limits.max_document_bytes,
+            "max_asset_bytes": limits.max_asset_bytes
+        }
+    })
+}
+
+pub fn state(room_id: &str, rev: u64, payload: Value) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "state",
+        "room_id": room_id,
+        "rev": rev,
+        "payload": payload
+    })
+}
+
+pub fn ack(room_id: &str, seq: Option<u64>, rev: u64) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "ack",
+        "room_id": room_id,
+        "seq": seq,
+        "rev": rev
+    })
+}
+
+pub fn remote_edit(room_id: &str, device_id: &str, rev: u64, payload: Value) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "remote.edit",
+        "room_id": room_id,
+        "device_id": device_id,
+        "rev": rev,
+        "payload": payload
+    })
+}
+
+pub fn conflict(room_id: &str, seq: Option<u64>, current_rev: u64, payload: Value) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "conflict",
+        "room_id": room_id,
+        "seq": seq,
+        "current_rev": current_rev,
+        "payload": payload
+    })
+}
+
+pub fn presence(room_id: &str, count: usize, peers: Vec<Peer>) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "presence",
+        "room_id": room_id,
+        "count": count,
+        "peers": peers
+    })
+}
+
+pub fn pong(ts: Option<u64>) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "pong",
+        "ts": ts
+    })
+}
+
+pub fn error(code: &str, message: impl AsRef<str>) -> Value {
+    json!({
+        "v": PROTOCOL_VERSION,
+        "type": "error",
+        "code": code,
+        "message": message.as_ref()
+    })
+}
+
+pub fn validate_id(name: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{name} is empty"));
+    }
+    if value.len() > 128 {
+        return Err(format!("{name} is too long"));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "{name} may only contain ASCII letters, digits, '-' and '_'"
+        ));
+    }
+    Ok(())
+}
+
+pub fn serialized_size(value: &Value) -> usize {
+    serde_json::to_vec(value)
+        .map(|buf| buf.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn default_version() -> u16 {
+    PROTOCOL_VERSION
+}

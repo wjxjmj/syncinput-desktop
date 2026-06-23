@@ -1,0 +1,16 @@
+[Unit]
+Description=SyncInput remote sync server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/syncinput-server
+EnvironmentFile=%h/syncinput-server/syncinput-server.env
+ExecStart=%h/syncinput-server/syncinput-server
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target

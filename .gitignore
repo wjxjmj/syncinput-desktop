@@ -1,2 +1,7 @@
 /target
+/server/target
+/server/data
+/server/*.env
+/server/tools/__pycache__
+/AGENTS.md
 /.claude

@@ -1,0 +1,201 @@
+# SyncInput Remote Protocol v1
+
+This is the first remote protocol for the VPS relay. The server is
+authoritative: every accepted document update receives a monotonically
+increasing room revision.
+
+## Transport
+
+- WebSocket endpoint: `GET /ws`
+- First client message must be `client.hello`.
+- JSON text frames are always valid.
+- Binary frames may use SyncInput app-level compression:
+  - magic: `53 49 31 00` (`SI1\0`)
+  - algorithm byte: `01` for zstd
+  - payload: compressed UTF-8 JSON envelope
+- Clients must send `client.hello` uncompressed unless they already know the
+  server supports compressed binary frames.
+
+## Authentication
+
+The server checks `SYNCINPUT_TOKEN` when it is set.
+
+```json
+{
+  "type": "client.hello",
+  "v": 1,
+  "room_id": "default",
+  "device_id": "win_01",
+  "token": "secret",
+  "capabilities": {
+    "compression": ["none", "zstd"],
+    "patch": false,
+    "assets": true
+  }
+}
+```
+
+Tokens are only sent in `client.hello` for WebSocket and in REST auth for asset
+upload. Edit messages do not carry tokens.
+
+## Server Hello
+
+```json
+{
+  "type": "server.hello",
+  "v": 1,
+  "server_id": "uuid",
+  "client_id": 1,
+  "room_id": "default",
+  "rev": 0,
+  "peers": [],
+  "capabilities": {
+    "compression": ["none", "zstd"],
+    "compression_min_bytes": 1024,
+    "patch": false,
+    "assets": true,
+    "max_message_bytes": 2097152,
+    "max_document_bytes": 1048576,
+    "max_asset_bytes": 20971520
+  }
+}
+```
+
+## State
+
+The server sends the current room state immediately after `server.hello`.
+
+```json
+{
+  "type": "state",
+  "v": 1,
+  "room_id": "default",
+  "rev": 0,
+  "payload": {
+    "kind": "text",
+    "text": ""
+  }
+}
+```
+
+The payload is intentionally opaque to the server. Current clients should use:
+
+- `{"kind":"text","text":"..."}` for native text clients.
+- `{"kind":"html","html":"..."}` for the existing rich WebView editor.
+
+## Full Edit
+
+```json
+{
+  "type": "edit.full",
+  "v": 1,
+  "room_id": "default",
+  "device_id": "android_01",
+  "seq": 7,
+  "base_rev": 3,
+  "payload": {
+    "kind": "text",
+    "text": "hello"
+  }
+}
+```
+
+If `base_rev` equals the current server revision, the server accepts the edit,
+increments `rev`, sends `ack` to the sender, and broadcasts `remote.edit` to
+other clients.
+
+```json
+{
+  "type": "ack",
+  "v": 1,
+  "room_id": "default",
+  "seq": 7,
+  "rev": 4
+}
+```
+
+```json
+{
+  "type": "remote.edit",
+  "v": 1,
+  "room_id": "default",
+  "device_id": "android_01",
+  "rev": 4,
+  "payload": {
+    "kind": "text",
+    "text": "hello"
+  }
+}
+```
+
+If `base_rev` is stale, the server sends `conflict` with the latest state.
+The client should replace its local state or rebase a future patch.
+
+## Future Patch Message
+
+The v1 server advertises `patch: false`. The reserved shape is:
+
+```json
+{
+  "type": "edit.patch",
+  "v": 1,
+  "base_rev": 12,
+  "payload": {
+    "ops": [
+      { "retain": 5 },
+      { "delete": 2 },
+      { "insert": "abc" }
+    ]
+  }
+}
+```
+
+## Assets
+
+Large images should not be embedded as base64 in remote HTML. Upload binary
+assets first, then put an `asset://<asset_id>` reference in the document.
+
+1. Initialize upload:
+
+```http
+POST /v1/assets/init
+Content-Type: application/json
+
+{
+  "room_id": "default",
+  "device_id": "android_01",
+  "token": "secret",
+  "name": "image.png",
+  "mime": "image/png",
+  "size": 12345,
+  "sha256": "optional64hex"
+}
+```
+
+2. Upload bytes:
+
+```http
+PUT /v1/assets/<asset_id>
+Authorization: Bearer secret
+Content-Type: image/png
+```
+
+3. Insert a reference in text/html payload:
+
+```json
+{
+  "kind": "html",
+  "html": "<img src=\"/v1/assets/<asset_id>\">"
+}
+```
+
+## Compression Policy
+
+Compression is required as a protocol capability, not for every message.
+
+- Small edit messages should usually stay uncompressed.
+- `state`, `remote.edit`, and other large payloads may use zstd binary frames
+  when the client advertised `"zstd"`.
+- The default compression threshold is 1024 bytes.
+- Authentication is kept out of edit messages, so document compression does not
+  mix user-controlled text with the auth token.
