@@ -106,6 +106,8 @@ class MainActivity : Activity() {
     private var syncingFromRemote = false
     private var remoteRev = 0L
     private var syncSeq = 0L
+    private val pendingSends = linkedMapOf<Long, Long>()
+    private var lastAckRttMs: Long? = null
     private var syncedEditorText = ""
     private var deviceId = ""
     private val sendSyncRunnable = Runnable { sendCurrentContent() }
@@ -651,6 +653,7 @@ class MainActivity : Activity() {
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
         remoteRev = 0L
+        pendingSends.clear()
         syncedEditorText = editor.text?.toString().orEmpty()
         Log.i(
             TAG,
@@ -704,6 +707,7 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(sendSyncRunnable)
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
+        pendingSends.clear()
         syncSocket?.close(1000, "user disabled remote sync")
         syncSocket = null
     }
@@ -712,6 +716,7 @@ class MainActivity : Activity() {
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
         syncSocket = null
+        pendingSends.clear()
         if (syncManuallyClosed || !remoteEnabled || serverUrl.isBlank()) return
         setStatusMessage("同步断开：$reason")
         mainHandler.removeCallbacks(reconnectRunnable)
@@ -782,7 +787,7 @@ class MainActivity : Activity() {
             }
             "ack" -> {
                 syncProtocol = SyncProtocol.REMOTE
-                remoteRev = msg.optLong("rev", remoteRev)
+                handleRemoteAck(msg)
             }
             "conflict" -> {
                 syncProtocol = SyncProtocol.REMOTE
@@ -859,6 +864,29 @@ class MainActivity : Activity() {
         syncSocket?.send(JSONObject().put("type", "state.get").toString())
     }
 
+    private fun trackPendingSend(seq: Long, clientTs: Long) {
+        pendingSends[seq] = clientTs
+        while (pendingSends.size > MAX_PENDING_SENDS) {
+            val firstKey = pendingSends.keys.firstOrNull() ?: break
+            pendingSends.remove(firstKey)
+        }
+    }
+
+    private fun handleRemoteAck(msg: JSONObject) {
+        remoteRev = msg.optLong("rev", remoteRev)
+        val seq = msg.optLong("seq", -1L)
+        val sentAt = if (msg.has("client_ts") && !msg.isNull("client_ts")) {
+            msg.optLong("client_ts", -1L)
+        } else {
+            pendingSends[seq] ?: -1L
+        }
+        if (sentAt > 0L) {
+            lastAckRttMs = (System.currentTimeMillis() - sentAt).coerceAtLeast(0L)
+            Log.d(TAG, "sync ack seq=$seq rev=$remoteRev rtt=${lastAckRttMs}ms")
+        }
+        pendingSends.remove(seq)
+    }
+
     private fun scheduleSyncSend() {
         if (syncingFromRemote) return
         if (!remoteEnabled || serverUrl.isBlank() || !syncConnected) return
@@ -881,12 +909,14 @@ class MainActivity : Activity() {
         val patch = buildTextPatch(syncedEditorText, text) ?: return
         val baseRev = remoteRev
         syncSeq += 1
+        val clientTs = System.currentTimeMillis()
         val edit = JSONObject()
             .put("type", "edit.patch")
             .put("v", 1)
             .put("room_id", effectiveRoomId())
             .put("device_id", deviceId)
             .put("seq", syncSeq)
+            .put("client_ts", clientTs)
             .put("base_rev", baseRev)
             .put("patch", JSONObject()
                 .put("kind", "text")
@@ -895,6 +925,7 @@ class MainActivity : Activity() {
                 .put("text", patch.text)
             )
         if (webSocket.send(edit.toString())) {
+            trackPendingSend(syncSeq, clientTs)
             syncedEditorText = text
             remoteRev = baseRev + 1
         }
@@ -2108,6 +2139,7 @@ class MainActivity : Activity() {
         const val DEFAULT_FONT_SIZE = 21f
         const val DEFAULT_ROOM_ID = "default"
         const val SYNC_DEBOUNCE_MS = 60L
+        const val MAX_PENDING_SENDS = 64
         const val RECONNECT_DELAY_MS = 2000L
         const val MENU_ANIM_MS = 240L
         const val SECTION_ANIM_MS = 180L

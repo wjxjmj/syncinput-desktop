@@ -382,6 +382,7 @@ async fn handle_client_message(
                     client_id,
                     device_id,
                     edit.seq,
+                    edit.client_ts,
                     edit.base_rev,
                     edit.payload,
                 )
@@ -442,6 +443,7 @@ async fn handle_client_message(
                     client_id,
                     device_id,
                     edit.seq,
+                    edit.client_ts,
                     edit.base_rev,
                     edit.patch,
                 )

@@ -11,6 +11,20 @@ import time
 from urllib.parse import urlparse
 
 
+def load_env_token(path):
+    if not path:
+        return None
+    with open(path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, value = stripped.split("=", 1)
+            if key.strip() == "SYNCINPUT_TOKEN":
+                return value.strip().strip("\"'")
+    return None
+
+
 class WebSocket:
     def __init__(self, url):
         parsed = urlparse(url)
@@ -138,8 +152,11 @@ def main():
     parser.add_argument("--url", default="ws://127.0.0.1:8787/ws")
     parser.add_argument("--room", default=f"smoke_{int(time.time())}")
     parser.add_argument("--token", default=os.environ.get("SYNCINPUT_TOKEN"))
+    parser.add_argument("--token-file")
     parser.add_argument("--room-password", default=os.environ.get("SYNCINPUT_ROOM_PASSWORD", "smoke-password"))
     args = parser.parse_args()
+    if not args.token and args.token_file:
+        args.token = load_env_token(args.token_file)
 
     a = WebSocket(args.url)
     b = WebSocket(args.url)
@@ -160,12 +177,14 @@ def main():
             "room_id": args.room,
             "device_id": "smoke_a",
             "seq": 1,
+            "client_ts": int(time.time() * 1000),
             "base_rev": 0,
             "payload": {"kind": "text", "text": "from-a"},
         })
         ack = recv_until(a, "ack")
         remote = recv_until(b, "remote.edit")
         assert ack["rev"] == 1, ack
+        assert "client_ts" in ack and "server_ts" in ack, ack
         assert remote["rev"] == 1, remote
         assert remote["payload"]["text"] == "from-a", remote
 
@@ -175,12 +194,14 @@ def main():
             "room_id": args.room,
             "device_id": "smoke_b",
             "seq": 2,
+            "client_ts": int(time.time() * 1000),
             "base_rev": 1,
             "patch": {"kind": "text", "start": 5, "end": 6, "text": "b"},
         })
         ack = recv_until(b, "ack")
         remote = recv_until(a, "remote.patch")
         assert ack["rev"] == 2, ack
+        assert "client_ts" in ack and "server_ts" in ack, ack
         assert remote["rev"] == 2, remote
         assert remote["patch"]["text"] == "b", remote
 

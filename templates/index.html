@@ -363,6 +363,9 @@ let remoteRev = 0;
 let syncSeq = 0;
 let remoteLastErrorAt = 0;
 let syncedText = "";
+let pendingSends = new Map();
+let lastAckRtt = null;
+let isComposing = false;
 let deviceId = localStorage.getItem("deviceId");
 if (!deviceId) {
   const randomId = globalThis.crypto && globalThis.crypto.randomUUID
@@ -997,14 +1000,49 @@ function applyRemotePayload(payload) {
 function applyRemoteTextPatch(patch) {
   if (!patch || chatMode || patch.kind !== "text") return false;
   const current = editor.textContent || "";
-  if (patch.start < 0 || patch.end < patch.start || patch.end > current.length) return false;
-  const next = current.slice(0, patch.start) + (patch.text || "") + current.slice(patch.end);
+  const start = Number(patch.start);
+  const end = Number(patch.end);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > current.length) return false;
+  const insert = patch.text || "";
+  const next = current.slice(0, start) + insert + current.slice(end);
   syncing = true;
-  editor.textContent = next;
+  if (!replaceEditorTextRange(start, end, insert)) {
+    editor.textContent = next;
+  }
   syncedText = next;
   syncing = false;
   autoCopyState();
   return true;
+}
+
+function replaceEditorTextRange(start, end, insert) {
+  if (editor.childNodes.length === 0 && start === 0 && end === 0) {
+    if (insert) editor.appendChild(document.createTextNode(insert));
+    return true;
+  }
+  if (editor.childNodes.length !== 1 || editor.firstChild.nodeType !== Node.TEXT_NODE) {
+    return false;
+  }
+  editor.firstChild.replaceData(start, end - start, insert);
+  return true;
+}
+
+function trackPendingSend(seq, clientTs) {
+  pendingSends.set(seq, clientTs);
+  if (pendingSends.size > 64) {
+    pendingSends.delete(pendingSends.keys().next().value);
+  }
+}
+
+function handleRemoteAck(msg) {
+  remoteRev = msg.rev || remoteRev;
+  const seq = msg.seq;
+  const sentAt = Number.isFinite(msg.client_ts) ? msg.client_ts : pendingSends.get(seq);
+  if (sentAt) {
+    lastAckRtt = Math.max(0, Date.now() - sentAt);
+    console.debug(`[sync] ack seq=${seq ?? "-"} rev=${remoteRev} rtt=${lastAckRtt}ms`);
+  }
+  pendingSends.delete(seq);
 }
 
 function handleRemoteMessage(msg) {
@@ -1021,7 +1059,7 @@ function handleRemoteMessage(msg) {
     remoteRev = msg.rev || remoteRev;
     if (!applyRemoteTextPatch(msg.patch)) requestRemoteState();
   } else if (msg.type === "ack") {
-    remoteRev = msg.rev || remoteRev;
+    handleRemoteAck(msg);
   } else if (msg.type === "conflict") {
     remoteRev = msg.current_rev || remoteRev;
     applyRemotePayload(msg.payload);
@@ -1149,6 +1187,8 @@ function sendSync() {
     if (!richContent && !patch) return;
     const baseRev = remoteRev;
     syncSeq += 1;
+    const clientTs = Date.now();
+    trackPendingSend(syncSeq, clientTs);
     if (patch) {
       ws.send(JSON.stringify({
         type: "edit.patch",
@@ -1156,6 +1196,7 @@ function sendSync() {
         room_id: normalizeSyncId(setSyncId.value) || "default",
         device_id: deviceId,
         seq: syncSeq,
+        client_ts: clientTs,
         base_rev: baseRev,
         patch
       }));
@@ -1166,6 +1207,7 @@ function sendSync() {
         room_id: normalizeSyncId(setSyncId.value) || "default",
         device_id: deviceId,
         seq: syncSeq,
+        client_ts: clientTs,
         base_rev: baseRev,
         payload: richContent
           ? { kind: "html", html: editor.innerHTML, text }
@@ -1202,9 +1244,22 @@ function buildTextPatch(before, after) {
 }
 
 editor.addEventListener("input", () => {
-  if (syncing || chatMode) return;
+  if (syncing || chatMode || isComposing) return;
   clearTimeout(debounceTimer);
   debounceTimer = setTimeout(sendSync, 60);
+  autoCopyState();
+});
+
+editor.addEventListener("compositionstart", () => {
+  isComposing = true;
+  clearTimeout(debounceTimer);
+});
+
+editor.addEventListener("compositionend", () => {
+  isComposing = false;
+  if (syncing || chatMode) return;
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(sendSync, 20);
   autoCopyState();
 });
 

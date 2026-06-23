@@ -92,6 +92,7 @@ The payload is intentionally opaque to the server. Current clients should use:
   "room_id": "default",
   "device_id": "android_01",
   "seq": 7,
+  "client_ts": 1782153000000,
   "base_rev": 3,
   "payload": {
     "kind": "text",
@@ -110,9 +111,15 @@ other clients.
   "v": 1,
   "room_id": "default",
   "seq": 7,
-  "rev": 4
+  "rev": 4,
+  "client_ts": 1782153000000,
+  "server_ts": 1782153000018
 }
 ```
+
+`client_ts` is optional and uses Unix milliseconds from the sender. The server
+echoes it in `ack` and adds `server_ts` so clients can log round-trip latency
+without changing the document state.
 
 ```json
 {
@@ -145,6 +152,7 @@ mobile edits aligned with client-side cursor positions.
   "room_id": "default",
   "device_id": "android_01",
   "seq": 8,
+  "client_ts": 1782153000500,
   "base_rev": 12,
   "patch": {
     "kind": "text",

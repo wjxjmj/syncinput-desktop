@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const DEFAULT_PAYLOAD: &str = r#"{"kind":"text","text":""}"#;
@@ -46,6 +47,8 @@ pub struct EditFull {
     pub device_id: Option<String>,
     #[serde(default)]
     pub seq: Option<u64>,
+    #[serde(default)]
+    pub client_ts: Option<u64>,
     pub base_rev: u64,
     pub payload: Value,
 }
@@ -69,6 +72,8 @@ pub struct EditPatch {
     pub device_id: Option<String>,
     #[serde(default)]
     pub seq: Option<u64>,
+    #[serde(default)]
+    pub client_ts: Option<u64>,
     pub base_rev: u64,
     pub patch: ReplacePatch,
 }
@@ -151,13 +156,15 @@ pub fn state(room_id: &str, rev: u64, payload: Value) -> Value {
     })
 }
 
-pub fn ack(room_id: &str, seq: Option<u64>, rev: u64) -> Value {
+pub fn ack(room_id: &str, seq: Option<u64>, rev: u64, client_ts: Option<u64>) -> Value {
     json!({
         "v": PROTOCOL_VERSION,
         "type": "ack",
         "room_id": room_id,
         "seq": seq,
-        "rev": rev
+        "rev": rev,
+        "client_ts": client_ts,
+        "server_ts": unix_ms()
     })
 }
 
@@ -251,4 +258,11 @@ fn default_version() -> u16 {
 
 fn default_patch_kind() -> String {
     "text".to_owned()
+}
+
+fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
 }

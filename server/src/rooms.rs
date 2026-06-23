@@ -186,6 +186,7 @@ impl Rooms {
         source_client_id: u64,
         source_device_id: &str,
         seq: Option<u64>,
+        client_ts: Option<u64>,
         base_rev: u64,
         payload: Value,
     ) -> Result<ApplyResult> {
@@ -229,7 +230,7 @@ impl Rooms {
                 updated_at_unix_ms: now_unix_ms(),
             };
             let result = ApplyResult::Applied {
-                ack: ack(room_id, seq, rev),
+                ack: ack(room_id, seq, rev, client_ts),
             };
             (store, recipients, outbound, result)
         };
@@ -251,6 +252,7 @@ impl Rooms {
         source_client_id: u64,
         source_device_id: &str,
         seq: Option<u64>,
+        client_ts: Option<u64>,
         base_rev: u64,
         patch: ReplacePatch,
     ) -> Result<ApplyResult> {
@@ -310,7 +312,7 @@ impl Rooms {
                 updated_at_unix_ms: now_unix_ms(),
             };
             let result = ApplyResult::Applied {
-                ack: ack(room_id, seq, rev),
+                ack: ack(room_id, seq, rev, client_ts),
             };
             (store, recipients, patch_message, full_message, result)
         };
