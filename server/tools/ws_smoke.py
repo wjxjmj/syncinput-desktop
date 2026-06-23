@@ -202,6 +202,7 @@ def main():
         assert ack["rev"] == 1, ack
         assert "client_ts" in ack and "server_ts" in ack, ack
         assert remote["rev"] == 1, remote
+        assert remote["seq"] == 1, remote
         assert remote["payload"]["text"] == "from-a", remote
 
         b.send_json({
@@ -219,6 +220,7 @@ def main():
         assert ack["rev"] == 2, ack
         assert "client_ts" in ack and "server_ts" in ack, ack
         assert remote["rev"] == 2, remote
+        assert remote["seq"] == 2, remote
         assert remote["patch"]["text"] == "b", remote
 
         print(f"OK room={args.room} final_rev=2")

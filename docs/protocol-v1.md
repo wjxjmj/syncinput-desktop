@@ -127,6 +127,7 @@ without changing the document state.
   "v": 1,
   "room_id": "default",
   "device_id": "android_01",
+  "seq": 7,
   "rev": 4,
   "payload": {
     "kind": "text",
@@ -173,6 +174,7 @@ that advertised `"patch": true`:
   "v": 1,
   "room_id": "default",
   "device_id": "android_01",
+  "seq": 8,
   "rev": 13,
   "patch": {
     "kind": "text",
@@ -241,6 +243,11 @@ The sender receives a lightweight delivery acknowledgment:
 Clients should keep the WebSocket relay active until the WebRTC data channel is
 open and has exchanged a small app-level ping. If P2P setup fails, stalls, or
 later loses health, clients keep using the relay path.
+
+When the data channel is ready, clients may send an edit over P2P immediately
+and still mirror the same edit to the server. The server includes the sender's
+`seq` in `remote.edit` and `remote.patch`, so receivers can deduplicate a relay
+echo that has already arrived over P2P.
 
 ## Assets
 

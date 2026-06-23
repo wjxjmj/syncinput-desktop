@@ -368,6 +368,14 @@ let lastAckRtt = null;
 let isComposing = false;
 let forceNextFullSync = false;
 let recoverLocalTextAfterState = null;
+let peerTargetId = null;
+let peerConnection = null;
+let peerChannel = null;
+let p2pReady = false;
+let p2pSignalSeq = 0;
+let p2pPingSeq = 0;
+let pendingIceCandidates = [];
+let seenRemoteEdits = new Set();
 let deviceId = localStorage.getItem("deviceId");
 if (!deviceId) {
   const randomId = globalThis.crypto && globalThis.crypto.randomUUID
@@ -1096,14 +1104,17 @@ function handleRemoteMessage(msg) {
   if (msg.type === "server.hello") {
     remoteRev = msg.rev || 0;
     updateRemotePresence(Array.isArray(msg.peers) ? msg.peers.length : 1);
+    maybeStartP2P(msg.peers);
   } else if (msg.type === "state") {
     remoteRev = msg.rev || remoteRev;
     applyRemotePayload(msg.payload);
   } else if (msg.type === "remote.edit") {
     remoteRev = msg.rev || remoteRev;
+    if (rememberRemoteEdit(msg.device_id, msg.seq)) return;
     applyRemotePayload(msg.payload);
   } else if (msg.type === "remote.patch") {
     remoteRev = msg.rev || remoteRev;
+    if (rememberRemoteEdit(msg.device_id, msg.seq)) return;
     if (!applyRemoteTextPatch(msg.patch)) requestRemoteState();
   } else if (msg.type === "ack") {
     handleRemoteAck(msg);
@@ -1111,6 +1122,11 @@ function handleRemoteMessage(msg) {
     recoverFromRemoteConflict(msg.payload, msg.current_rev);
   } else if (msg.type === "presence") {
     updateRemotePresence(msg.count || 1);
+    maybeStartP2P(msg.peers);
+  } else if (msg.type === "peer.signal") {
+    handlePeerSignal(msg);
+  } else if (msg.type === "signal.ack") {
+    // Signaling delivery ack is useful for diagnostics but not part of document state.
   } else if (msg.type === "error") {
     if ((msg.code || "") === "apply_failed") {
       recoverLocalTextAfterState = editor.textContent || "";
@@ -1163,12 +1179,207 @@ function updateRemotePresence(count) {
   }
 }
 
+function remoteRoomId() {
+  return normalizeSyncId(setSyncId.value) || "default";
+}
+
+function remoteEditKey(device, seq) {
+  return device && seq != null ? `${device}:${seq}` : "";
+}
+
+function rememberRemoteEdit(device, seq) {
+  const key = remoteEditKey(device, seq);
+  if (!key) return false;
+  const seen = seenRemoteEdits.has(key);
+  seenRemoteEdits.add(key);
+  if (seenRemoteEdits.size > 256) {
+    seenRemoteEdits.delete(seenRemoteEdits.values().next().value);
+  }
+  return seen;
+}
+
+function resetP2P() {
+  p2pReady = false;
+  pendingIceCandidates = [];
+  if (peerChannel) {
+    try { peerChannel.close(); } catch {}
+  }
+  if (peerConnection) {
+    try { peerConnection.close(); } catch {}
+  }
+  peerChannel = null;
+  peerConnection = null;
+}
+
+function choosePeer(peers) {
+  if (!Array.isArray(peers)) return null;
+  const ids = peers
+    .map(peer => peer && peer.device_id)
+    .filter(id => id && id !== deviceId)
+    .sort();
+  return ids[0] || null;
+}
+
+function maybeStartP2P(peers) {
+  if (wsProtocol !== "remote" || !("RTCPeerConnection" in window)) return;
+  const target = choosePeer(peers);
+  if (!target) {
+    peerTargetId = null;
+    resetP2P();
+    return;
+  }
+  if (peerTargetId !== target) {
+    peerTargetId = target;
+    resetP2P();
+  }
+  if (deviceId < target && !peerConnection) {
+    createPeerConnection(target, true);
+  }
+}
+
+function sendPeerSignal(payload, to = peerTargetId) {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !to) return;
+  p2pSignalSeq += 1;
+  ws.send(JSON.stringify({
+    type: "peer.signal",
+    v: 1,
+    room_id: remoteRoomId(),
+    device_id: deviceId,
+    seq: p2pSignalSeq,
+    to,
+    payload
+  }));
+}
+
+function createPeerConnection(target, initiator) {
+  resetP2P();
+  peerTargetId = target;
+  peerConnection = new RTCPeerConnection({
+    iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+  });
+  peerConnection.onicecandidate = event => {
+    if (!event.candidate) return;
+    sendPeerSignal({
+      kind: "candidate",
+      candidate: event.candidate.candidate,
+      sdpMid: event.candidate.sdpMid,
+      sdpMLineIndex: event.candidate.sdpMLineIndex
+    }, target);
+  };
+  peerConnection.ondatachannel = event => setupPeerChannel(event.channel);
+  peerConnection.onconnectionstatechange = () => {
+    const state = peerConnection?.connectionState;
+    if (state === "failed" || state === "disconnected" || state === "closed") {
+      p2pReady = false;
+    }
+  };
+  if (initiator) {
+    setupPeerChannel(peerConnection.createDataChannel("syncinput", { ordered: true }));
+    peerConnection.createOffer()
+      .then(offer => peerConnection.setLocalDescription(offer).then(() => offer))
+      .then(offer => sendPeerSignal({ kind: "offer", sdp: offer.sdp }, target))
+      .catch(err => console.warn("[p2p] create offer failed", err));
+  }
+}
+
+function setupPeerChannel(channel) {
+  peerChannel = channel;
+  peerChannel.onopen = () => {
+    p2pReady = false;
+    p2pPingSeq += 1;
+    sendPeerData({ type: "p2p.ping", id: p2pPingSeq, ts: Date.now() });
+  };
+  peerChannel.onclose = () => { p2pReady = false; };
+  peerChannel.onerror = () => { p2pReady = false; };
+  peerChannel.onmessage = event => {
+    try {
+      handlePeerData(JSON.parse(event.data));
+    } catch (err) {
+      console.warn("[p2p] bad data", err);
+    }
+  };
+}
+
+function sendPeerData(value) {
+  if (!peerChannel || peerChannel.readyState !== "open") return false;
+  peerChannel.send(JSON.stringify(value));
+  return true;
+}
+
+function sendP2PEdit(value) {
+  if (!p2pReady) return false;
+  return sendPeerData(value);
+}
+
+function handlePeerData(msg) {
+  if (!msg || msg.device_id === deviceId) return;
+  if (msg.type === "p2p.ping") {
+    sendPeerData({ type: "p2p.pong", id: msg.id, ts: msg.ts });
+    return;
+  }
+  if (msg.type === "p2p.pong") {
+    p2pReady = true;
+    console.debug("[p2p] data channel ready");
+    return;
+  }
+  if (msg.type === "edit.full") {
+    if (rememberRemoteEdit(msg.device_id, msg.seq)) return;
+    applyRemotePayload(msg.payload);
+    return;
+  }
+  if (msg.type === "edit.patch") {
+    if (rememberRemoteEdit(msg.device_id, msg.seq)) return;
+    if (!applyRemoteTextPatch(msg.patch)) requestRemoteState();
+  }
+}
+
+async function handlePeerSignal(msg) {
+  const from = msg.from;
+  const payload = msg.payload || {};
+  if (!from || from === deviceId) return;
+  if (!peerConnection || peerTargetId !== from) {
+    createPeerConnection(from, false);
+  }
+  try {
+    if (payload.kind === "offer") {
+      await peerConnection.setRemoteDescription({ type: "offer", sdp: payload.sdp });
+      for (const candidate of pendingIceCandidates.splice(0)) {
+        await peerConnection.addIceCandidate(candidate);
+      }
+      const answer = await peerConnection.createAnswer();
+      await peerConnection.setLocalDescription(answer);
+      sendPeerSignal({ kind: "answer", sdp: answer.sdp }, from);
+    } else if (payload.kind === "answer") {
+      await peerConnection.setRemoteDescription({ type: "answer", sdp: payload.sdp });
+      for (const candidate of pendingIceCandidates.splice(0)) {
+        await peerConnection.addIceCandidate(candidate);
+      }
+    } else if (payload.kind === "candidate") {
+      const candidate = {
+        candidate: payload.candidate,
+        sdpMid: payload.sdpMid,
+        sdpMLineIndex: payload.sdpMLineIndex
+      };
+      if (peerConnection.remoteDescription) {
+        await peerConnection.addIceCandidate(candidate);
+      } else {
+        pendingIceCandidates.push(candidate);
+      }
+    }
+  } catch (err) {
+    console.warn("[p2p] signal failed", err);
+    p2pReady = false;
+  }
+}
+
 function connect() {
   wsProtocol = remoteEnabledNow() ? "remote" : "legacy";
   remoteRev = 0;
   pendingSends.clear();
   forceNextFullSync = false;
   recoverLocalTextAfterState = null;
+  seenRemoteEdits.clear();
+  resetP2P();
   let wsUrl = `ws://${location.host}/ws`;
   if (wsProtocol === "remote") {
     try {
@@ -1247,21 +1458,23 @@ function sendSync() {
     const clientTs = Date.now();
     trackPendingSend(syncSeq, clientTs, text);
     if (patch) {
-      ws.send(JSON.stringify({
+      const outbound = {
         type: "edit.patch",
         v: 1,
-        room_id: normalizeSyncId(setSyncId.value) || "default",
+        room_id: remoteRoomId(),
         device_id: deviceId,
         seq: syncSeq,
         client_ts: clientTs,
         base_rev: baseRev,
         patch
-      }));
+      };
+      sendP2PEdit(outbound);
+      ws.send(JSON.stringify(outbound));
     } else {
-      ws.send(JSON.stringify({
+      const outbound = {
         type: "edit.full",
         v: 1,
-        room_id: normalizeSyncId(setSyncId.value) || "default",
+        room_id: remoteRoomId(),
         device_id: deviceId,
         seq: syncSeq,
         client_ts: clientTs,
@@ -1269,7 +1482,9 @@ function sendSync() {
         payload: richContent
           ? { kind: "html", html: editor.innerHTML, text }
           : { kind: "text", text }
-      }));
+      };
+      sendP2PEdit(outbound);
+      ws.send(JSON.stringify(outbound));
     }
     forceNextFullSync = false;
     return;

@@ -185,23 +185,37 @@ pub fn ack(room_id: &str, seq: Option<u64>, rev: u64, client_ts: Option<u64>) ->
     })
 }
 
-pub fn remote_edit(room_id: &str, device_id: &str, rev: u64, payload: Value) -> Value {
+pub fn remote_edit(
+    room_id: &str,
+    device_id: &str,
+    seq: Option<u64>,
+    rev: u64,
+    payload: Value,
+) -> Value {
     json!({
         "v": PROTOCOL_VERSION,
         "type": "remote.edit",
         "room_id": room_id,
         "device_id": device_id,
+        "seq": seq,
         "rev": rev,
         "payload": payload
     })
 }
 
-pub fn remote_patch(room_id: &str, device_id: &str, rev: u64, patch: ReplacePatch) -> Value {
+pub fn remote_patch(
+    room_id: &str,
+    device_id: &str,
+    seq: Option<u64>,
+    rev: u64,
+    patch: ReplacePatch,
+) -> Value {
     json!({
         "v": PROTOCOL_VERSION,
         "type": "remote.patch",
         "room_id": room_id,
         "device_id": device_id,
+        "seq": seq,
         "rev": rev,
         "patch": patch
     })

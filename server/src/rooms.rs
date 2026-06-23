@@ -215,7 +215,7 @@ impl Rooms {
             room.rev += 1;
             room.payload = payload.clone();
             let rev = room.rev;
-            let outbound = remote_edit(room_id, source_device_id, rev, payload.clone());
+            let outbound = remote_edit(room_id, source_device_id, seq, rev, payload.clone());
             let recipients = room
                 .clients
                 .iter()
@@ -302,8 +302,8 @@ impl Rooms {
                 .filter(|client| client.client_id != source_client_id)
                 .map(|client| (client.tx.clone(), client.supports_patch))
                 .collect::<Vec<_>>();
-            let patch_message = remote_patch(room_id, source_device_id, rev, patch);
-            let full_message = remote_edit(room_id, source_device_id, rev, payload.clone());
+            let patch_message = remote_patch(room_id, source_device_id, seq, rev, patch);
+            let full_message = remote_edit(room_id, source_device_id, seq, rev, payload.clone());
             let store = StoredRoom {
                 room_id: room_id.to_owned(),
                 password_hash: room.password_hash.clone(),

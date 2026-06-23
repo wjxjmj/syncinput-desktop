@@ -47,9 +47,21 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.PeerConnection
+import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpReceiver
+import org.webrtc.SessionDescription
+import org.webrtc.SdpObserver
 import java.util.UUID
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
@@ -114,6 +126,15 @@ class MainActivity : Activity() {
     private var recoverLocalTextAfterState: String? = null
     private var syncedEditorText = ""
     private var deviceId = ""
+    private var peerConnectionFactory: PeerConnectionFactory? = null
+    private var peerConnection: PeerConnection? = null
+    private var peerDataChannel: DataChannel? = null
+    private var peerTargetId: String? = null
+    private var p2pReady = false
+    private var p2pSignalSeq = 0L
+    private var p2pPingSeq = 0L
+    private val pendingIceCandidates = mutableListOf<IceCandidate>()
+    private val seenRemoteEdits = linkedSetOf<String>()
     private val sendSyncRunnable = Runnable { sendCurrentContent() }
     private val reconnectRunnable = Runnable { connectSync() }
     private val tucaoTicker = object : Runnable {
@@ -661,6 +682,8 @@ class MainActivity : Activity() {
         pendingSends.clear()
         forceNextFullSync = false
         recoverLocalTextAfterState = null
+        seenRemoteEdits.clear()
+        resetP2P()
         syncedEditorText = editor.text?.toString().orEmpty()
         Log.i(
             TAG,
@@ -717,6 +740,8 @@ class MainActivity : Activity() {
         pendingSends.clear()
         forceNextFullSync = false
         recoverLocalTextAfterState = null
+        seenRemoteEdits.clear()
+        resetP2P()
         syncSocket?.close(1000, "user disabled remote sync")
         syncSocket = null
     }
@@ -728,6 +753,7 @@ class MainActivity : Activity() {
         pendingSends.clear()
         forceNextFullSync = false
         recoverLocalTextAfterState = null
+        p2pReady = false
         if (syncManuallyClosed || !remoteEnabled || serverUrl.isBlank()) return
         setStatusMessage("同步断开：$reason")
         mainHandler.removeCallbacks(reconnectRunnable)
@@ -758,6 +784,268 @@ class MainActivity : Activity() {
         webSocket.send(hello.toString())
     }
 
+    private fun ensurePeerFactory(): PeerConnectionFactory {
+        peerConnectionFactory?.let { return it }
+        val options = PeerConnectionFactory.InitializationOptions.builder(this)
+            .createInitializationOptions()
+        PeerConnectionFactory.initialize(options)
+        return PeerConnectionFactory.builder()
+            .createPeerConnectionFactory()
+            .also { peerConnectionFactory = it }
+    }
+
+    private fun choosePeer(peers: JSONArray?): String? {
+        if (peers == null) return null
+        val ids = mutableListOf<String>()
+        for (index in 0 until peers.length()) {
+            val id = peers.optJSONObject(index)?.optString("device_id").orEmpty()
+            if (id.isNotBlank() && id != deviceId) ids += id
+        }
+        return ids.sorted().firstOrNull()
+    }
+
+    private fun maybeStartP2P(peers: JSONArray?) {
+        if (syncProtocol != SyncProtocol.REMOTE) return
+        val target = choosePeer(peers)
+        if (target == null) {
+            peerTargetId = null
+            resetP2P()
+            return
+        }
+        if (peerTargetId != target) {
+            peerTargetId = target
+            resetP2P()
+        }
+        if (deviceId < target && peerConnection == null) {
+            createPeerConnection(target, initiator = true)
+        }
+    }
+
+    private fun resetP2P() {
+        p2pReady = false
+        pendingIceCandidates.clear()
+        peerDataChannel?.unregisterObserver()
+        peerDataChannel?.close()
+        peerConnection?.close()
+        peerDataChannel = null
+        peerConnection = null
+    }
+
+    private fun createPeerConnection(target: String, initiator: Boolean) {
+        resetP2P()
+        peerTargetId = target
+        val config = PeerConnection.RTCConfiguration(
+            listOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
+        )
+        peerConnection = ensurePeerFactory().createPeerConnection(config, object : PeerConnection.Observer {
+            override fun onSignalingChange(state: PeerConnection.SignalingState?) = Unit
+            override fun onIceConnectionReceivingChange(receiving: Boolean) = Unit
+            override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) = Unit
+            override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) = Unit
+            override fun onAddStream(stream: MediaStream?) = Unit
+            override fun onRemoveStream(stream: MediaStream?) = Unit
+            override fun onRenegotiationNeeded() = Unit
+            override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) = Unit
+
+            override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+                if (state == PeerConnection.IceConnectionState.FAILED ||
+                    state == PeerConnection.IceConnectionState.DISCONNECTED ||
+                    state == PeerConnection.IceConnectionState.CLOSED
+                ) {
+                    p2pReady = false
+                }
+            }
+
+            override fun onIceCandidate(candidate: IceCandidate?) {
+                if (candidate == null) return
+                sendPeerSignal(JSONObject()
+                    .put("kind", "candidate")
+                    .put("candidate", candidate.sdp)
+                    .put("sdpMid", candidate.sdpMid)
+                    .put("sdpMLineIndex", candidate.sdpMLineIndex)
+                )
+            }
+
+            override fun onDataChannel(channel: DataChannel?) {
+                if (channel != null) setupPeerDataChannel(channel)
+            }
+        })
+
+        if (initiator) {
+            val channel = peerConnection?.createDataChannel("syncinput", DataChannel.Init())
+            if (channel != null) setupPeerDataChannel(channel)
+            peerConnection?.createOffer(object : SimpleSdpObserver() {
+                override fun onCreateSuccess(desc: SessionDescription?) {
+                    if (desc == null) return
+                    peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                        override fun onSetSuccess() {
+                            sendPeerSignal(JSONObject()
+                                .put("kind", "offer")
+                                .put("sdp", desc.description)
+                            )
+                        }
+                    }, desc)
+                }
+            }, MediaConstraints())
+        }
+    }
+
+    private fun setupPeerDataChannel(channel: DataChannel) {
+        peerDataChannel?.unregisterObserver()
+        peerDataChannel = channel
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) = Unit
+
+            override fun onStateChange() {
+                if (channel.state() == DataChannel.State.OPEN) {
+                    p2pReady = false
+                    p2pPingSeq += 1
+                    sendPeerData(JSONObject()
+                        .put("type", "p2p.ping")
+                        .put("id", p2pPingSeq)
+                        .put("ts", System.currentTimeMillis())
+                    )
+                } else if (channel.state() == DataChannel.State.CLOSED) {
+                    p2pReady = false
+                }
+            }
+
+            override fun onMessage(buffer: DataChannel.Buffer?) {
+                if (buffer == null || buffer.binary) return
+                val bytes = ByteArray(buffer.data.remaining())
+                buffer.data.get(bytes)
+                try {
+                    handlePeerData(JSONObject(String(bytes, StandardCharsets.UTF_8)))
+                } catch (err: JSONException) {
+                    Log.w(TAG, "bad p2p data", err)
+                }
+            }
+        })
+    }
+
+    private fun sendPeerSignal(payload: JSONObject, to: String? = peerTargetId) {
+        val target = to ?: return
+        val webSocket = syncSocket ?: return
+        p2pSignalSeq += 1
+        webSocket.send(JSONObject()
+            .put("type", "peer.signal")
+            .put("v", 1)
+            .put("room_id", effectiveRoomId())
+            .put("device_id", deviceId)
+            .put("seq", p2pSignalSeq)
+            .put("to", target)
+            .put("payload", payload)
+            .toString()
+        )
+    }
+
+    private fun sendPeerData(value: JSONObject): Boolean {
+        val channel = peerDataChannel ?: return false
+        if (channel.state() != DataChannel.State.OPEN) return false
+        val bytes = value.toString().toByteArray(StandardCharsets.UTF_8)
+        return channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), false))
+    }
+
+    private fun sendP2PEdit(value: JSONObject): Boolean {
+        if (!p2pReady) return false
+        return sendPeerData(value)
+    }
+
+    private fun handlePeerData(msg: JSONObject) {
+        if (msg.optString("device_id") == deviceId) return
+        when (msg.optString("type")) {
+            "p2p.ping" -> sendPeerData(JSONObject()
+                .put("type", "p2p.pong")
+                .put("id", msg.optLong("id"))
+                .put("ts", msg.optLong("ts"))
+            )
+            "p2p.pong" -> {
+                p2pReady = true
+                setStatusMessage("P2P ready")
+            }
+            "edit.full" -> {
+                if (rememberRemoteEdit(msg.optString("device_id"), msg.optLong("seq", -1L))) return
+                applyRemotePayload(msg.optJSONObject("payload"))
+            }
+            "edit.patch" -> {
+                if (rememberRemoteEdit(msg.optString("device_id"), msg.optLong("seq", -1L))) return
+                if (!applyRemotePatch(msg.optJSONObject("patch"))) requestRemoteState()
+            }
+        }
+    }
+
+    private fun handlePeerSignal(msg: JSONObject) {
+        val from = msg.optString("from")
+        if (from.isBlank() || from == deviceId) return
+        val payload = msg.optJSONObject("payload") ?: return
+        if (peerConnection == null || peerTargetId != from) {
+            createPeerConnection(from, initiator = false)
+        }
+        when (payload.optString("kind")) {
+            "offer" -> {
+                val offer = SessionDescription(SessionDescription.Type.OFFER, payload.optString("sdp"))
+                peerConnection?.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        drainPendingIceCandidates()
+                        peerConnection?.createAnswer(object : SimpleSdpObserver() {
+                            override fun onCreateSuccess(desc: SessionDescription?) {
+                                if (desc == null) return
+                                peerConnection?.setLocalDescription(object : SimpleSdpObserver() {
+                                    override fun onSetSuccess() {
+                                        sendPeerSignal(JSONObject()
+                                            .put("kind", "answer")
+                                            .put("sdp", desc.description)
+                                        , from)
+                                    }
+                                }, desc)
+                            }
+                        }, MediaConstraints())
+                    }
+                }, offer)
+            }
+            "answer" -> {
+                val answer = SessionDescription(SessionDescription.Type.ANSWER, payload.optString("sdp"))
+                peerConnection?.setRemoteDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        drainPendingIceCandidates()
+                    }
+                }, answer)
+            }
+            "candidate" -> {
+                val candidate = IceCandidate(
+                    payload.optString("sdpMid"),
+                    payload.optInt("sdpMLineIndex"),
+                    payload.optString("candidate")
+                )
+                if (peerConnection?.remoteDescription != null) {
+                    peerConnection?.addIceCandidate(candidate)
+                } else {
+                    pendingIceCandidates += candidate
+                }
+            }
+        }
+    }
+
+    private fun drainPendingIceCandidates() {
+        val connection = peerConnection ?: return
+        pendingIceCandidates.forEach { connection.addIceCandidate(it) }
+        pendingIceCandidates.clear()
+    }
+
+    private fun remoteEditKey(device: String, seq: Long): String? {
+        return if (device.isNotBlank() && seq >= 0L) "$device:$seq" else null
+    }
+
+    private fun rememberRemoteEdit(device: String, seq: Long): Boolean {
+        val key = remoteEditKey(device, seq) ?: return false
+        val seen = key in seenRemoteEdits
+        seenRemoteEdits += key
+        while (seenRemoteEdits.size > MAX_SEEN_REMOTE_EDITS) {
+            seenRemoteEdits.remove(seenRemoteEdits.first())
+        }
+        return seen
+    }
+
     private fun handleSyncMessage(text: String) {
         val msg = try {
             JSONObject(text)
@@ -773,6 +1061,7 @@ class MainActivity : Activity() {
             "server.hello" -> {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
+                maybeStartP2P(msg.optJSONArray("peers"))
                 setStatusMessage("远程服务器已连接")
             }
             "state" -> {
@@ -785,12 +1074,14 @@ class MainActivity : Activity() {
             "remote.edit" -> {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
+                if (rememberRemoteEdit(msg.optString("device_id"), msg.optLong("seq", -1L))) return
                 applyRemotePayload(msg.optJSONObject("payload"))
                 setStatusMessage("收到远端修改")
             }
             "remote.patch" -> {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
+                if (rememberRemoteEdit(msg.optString("device_id"), msg.optLong("seq", -1L))) return
                 if (!applyRemotePatch(msg.optJSONObject("patch"))) {
                     requestRemoteState()
                 } else {
@@ -811,8 +1102,11 @@ class MainActivity : Activity() {
             }
             "presence" -> {
                 val count = msg.optInt("count", 1)
+                maybeStartP2P(msg.optJSONArray("peers"))
                 setStatusMessage(if (count >= 2) "对端已连接" else "已连接，等待对端")
             }
+            "peer.signal" -> handlePeerSignal(msg)
+            "signal.ack" -> Unit
             "pong" -> Unit
             "error" -> {
                 val code = msg.optString("code", "error")
@@ -994,6 +1288,7 @@ class MainActivity : Activity() {
         }
         if (webSocket.send(edit.toString())) {
             trackPendingSend(syncSeq, clientTs, text)
+            sendP2PEdit(edit)
             forceNextFullSync = false
         }
     }
@@ -2220,6 +2515,13 @@ class MainActivity : Activity() {
         val text: String
     )
 
+    private open class SimpleSdpObserver : SdpObserver {
+        override fun onCreateSuccess(desc: SessionDescription?) = Unit
+        override fun onSetSuccess() = Unit
+        override fun onCreateFailure(error: String?) = Unit
+        override fun onSetFailure(error: String?) = Unit
+    }
+
     private enum class SyncProtocol {
         UNKNOWN,
         REMOTE,
@@ -2247,6 +2549,7 @@ class MainActivity : Activity() {
         const val DEFAULT_ROOM_ID = "default"
         const val SYNC_DEBOUNCE_MS = 60L
         const val MAX_PENDING_SENDS = 64
+        const val MAX_SEEN_REMOTE_EDITS = 256
         const val RECONNECT_DELAY_MS = 2000L
         const val PANEL_ANIM_MS = 360L
         const val MENU_ANIM_MS = 240L

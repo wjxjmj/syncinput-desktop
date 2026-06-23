@@ -33,4 +33,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("com.journeyapps:zxing-android-embedded:4.3.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.webrtc:google-webrtc:1.0.32006")
 }
