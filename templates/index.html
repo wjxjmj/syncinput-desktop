@@ -1112,10 +1112,12 @@ function handleRemoteMessage(msg) {
     applyRemotePayload(msg.payload);
   } else if (msg.type === "remote.edit") {
     remoteRev = msg.rev || remoteRev;
+    if (msg.device_id === deviceId) return;
     if (rememberRemoteEdit(msg.device_id, msg.seq)) return;
     applyRemotePayload(msg.payload);
   } else if (msg.type === "remote.patch") {
     remoteRev = msg.rev || remoteRev;
+    if (msg.device_id === deviceId) return;
     if (rememberRemoteEdit(msg.device_id, msg.seq)) return;
     if (!applyRemoteTextPatch(msg.patch)) requestRemoteState();
   } else if (msg.type === "ack") {

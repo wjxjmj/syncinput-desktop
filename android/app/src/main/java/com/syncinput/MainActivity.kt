@@ -4,9 +4,13 @@ import android.animation.ValueAnimator
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.app.Activity
+import android.app.Dialog
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -40,6 +44,8 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.MultiFormatWriter
 import com.google.zxing.integration.android.IntentIntegrator
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -65,6 +71,7 @@ import java.net.DatagramSocket
 import java.net.InetSocketAddress
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.io.OutputStreamWriter
 import java.util.concurrent.TimeUnit
 
 class MainActivity : Activity() {
@@ -80,6 +87,7 @@ class MainActivity : Activity() {
     private lateinit var welcomeSubtitle: TextView
     private lateinit var statusText: TextView
     private lateinit var themeButton: ImageButton
+    private lateinit var connectionLightButton: ImageButton
     private var menuPopup: PopupWindow? = null
     private var menuDrawerRoot: FrameLayout? = null
     private var menuDrawerPage: View? = null
@@ -92,6 +100,8 @@ class MainActivity : Activity() {
     private var menuLocalPasswordInput: EditText? = null
     private var menuTargetIdInput: EditText? = null
     private var menuTargetPasswordInput: EditText? = null
+    private var pendingRemoteServerExportText: String? = null
+    private var qrScanMode = QrScanMode.CONNECT
 
     private val collapsedHeight by lazy { dp(190) }
     private val prefs by lazy { getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
@@ -117,6 +127,7 @@ class MainActivity : Activity() {
             .build()
     }
     private var syncSocket: WebSocket? = null
+    private var localIdentitySocket: WebSocket? = null
     private var syncProtocol = SyncProtocol.UNKNOWN
     private var syncConnected = false
     private var syncManuallyClosed = false
@@ -224,11 +235,27 @@ class MainActivity : Activity() {
             Gravity.TOP
         )
 
+        val leftActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
         val scan = compactIconButton(R.drawable.ic_menu_lines).apply {
             contentDescription = "菜单"
             setOnClickListener { showMenuPanel() }
         }
-        bar.addView(scan, FrameLayout.LayoutParams(dp(38), dp(42), Gravity.START or Gravity.TOP).apply {
+        leftActions.addView(scan, LinearLayout.LayoutParams(dp(38), dp(42)))
+        connectionLightButton = compactIconButton(R.drawable.ic_connection_light, tint = false).apply {
+            contentDescription = "连接状态"
+        }
+        leftActions.addView(connectionLightButton, LinearLayout.LayoutParams(dp(38), dp(42)).apply {
+            leftMargin = dp(4)
+        })
+        updateConnectionLight()
+        bar.addView(leftActions, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(42),
+            Gravity.START or Gravity.TOP
+        ).apply {
             leftMargin = dp(16)
             topMargin = dp(16)
         })
@@ -444,13 +471,29 @@ class MainActivity : Activity() {
         return if (darkMode) R.drawable.theme_sun else R.drawable.theme_moon
     }
 
-    private fun startQrScan() {
+    private fun updateConnectionLight() {
+        if (!::connectionLightButton.isInitialized) return
+        val healthy = remoteEnabled && serverUrl.isNotBlank() && syncConnected && syncProtocol != SyncProtocol.UNKNOWN
+        if (healthy) {
+            connectionLightButton.clearColorFilter()
+            connectionLightButton.alpha = 1f
+            connectionLightButton.contentDescription = "连接通畅"
+        } else {
+            val matrix = ColorMatrix().apply { setSaturation(0f) }
+            connectionLightButton.colorFilter = ColorMatrixColorFilter(matrix)
+            connectionLightButton.alpha = 0.48f
+            connectionLightButton.contentDescription = "连接不通畅"
+        }
+    }
+
+    private fun startQrScan(mode: QrScanMode = QrScanMode.CONNECT) {
+        qrScanMode = mode
         dismissMenuPanel(animated = false)
         if (expanded) collapseInput()
         IntentIntegrator(this).apply {
             setCaptureActivity(QrScanActivity::class.java)
             setDesiredBarcodeFormats(listOf("QR_CODE"))
-            setPrompt("扫描 Win 客户端二维码")
+            setPrompt(if (mode == QrScanMode.IMPORT_REMOTE_SERVER) "扫描远程服务器配置二维码" else "扫描 Win 客户端二维码")
             setBeepEnabled(false)
             setBarcodeImageEnabled(false)
             setOrientationLocked(false)
@@ -459,11 +502,23 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQUEST_EXPORT_REMOTE_SERVER_FILE) {
+            handleExportRemoteServerFileResult(resultCode, data)
+            return
+        }
+        if (requestCode == REQUEST_IMPORT_REMOTE_SERVER_FILE) {
+            handleImportRemoteServerFileResult(resultCode, data)
+            return
+        }
         val result = IntentIntegrator.parseActivityResult(requestCode, resultCode, data)
         if (result != null) {
+            val mode = qrScanMode
+            qrScanMode = QrScanMode.CONNECT
             val scanned = result.contents
             if (scanned.isNullOrBlank()) {
                 setStatusMessage(statusLabel())
+            } else if (mode == QrScanMode.IMPORT_REMOTE_SERVER) {
+                importRemoteServerConfigText(scanned)
             } else {
                 applyScannedServer(scanned)
             }
@@ -686,6 +741,7 @@ class MainActivity : Activity() {
         syncSocket = null
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
+        updateConnectionLight()
         remoteRev = 0L
         pendingSends.clear()
         forceNextFullSync = false
@@ -707,6 +763,7 @@ class MainActivity : Activity() {
                 Log.i(TAG, "websocket onOpen http=${response.code}")
                 runOnUiThread {
                     syncConnected = true
+                    updateConnectionLight()
                     setStatusMessage("已连接，等待同步状态")
                     sendRemoteHello(webSocket)
                 }
@@ -747,6 +804,7 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacks(sendSyncRunnable)
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
+        updateConnectionLight()
         pendingSends.clear()
         forceNextFullSync = false
         recoverLocalTextAfterState = null
@@ -756,11 +814,14 @@ class MainActivity : Activity() {
         lastNativeUdpProbeKey = ""
         syncSocket?.close(1000, "user disabled remote sync")
         syncSocket = null
+        localIdentitySocket?.close(1000, "user disabled remote sync")
+        localIdentitySocket = null
     }
 
     private fun handleSyncClosed(reason: String) {
         syncConnected = false
         syncProtocol = SyncProtocol.UNKNOWN
+        updateConnectionLight()
         syncSocket = null
         pendingSends.clear()
         forceNextFullSync = false
@@ -795,6 +856,81 @@ class MainActivity : Activity() {
         }
         Log.i(TAG, "send client.hello room=$connectRoomId tokenPresent=${accessToken.isNotBlank()}")
         webSocket.send(hello.toString())
+    }
+
+    private fun syncLocalIdentityToServer() {
+        val wsUrl = buildWebSocketUrl(serverUrl) ?: run {
+            setStatusMessage("服务器地址无效")
+            return
+        }
+        val roomId = localSyncId
+        val roomPassword = localSyncPassword
+        val token = accessToken
+        val registerDeviceId = "${deviceId}-local"
+
+        localIdentitySocket?.cancel()
+        val request = Request.Builder().url(wsUrl).build()
+        localIdentitySocket = syncClient.newWebSocket(request, object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                val hello = JSONObject()
+                    .put("type", "client.hello")
+                    .put("v", 1)
+                    .put("room_id", roomId)
+                    .put("device_id", registerDeviceId)
+                    .put("device_name", "${Build.MANUFACTURER} ${Build.MODEL} 本机 ID".trim())
+                    .put("capabilities", JSONObject()
+                        .put("compression", org.json.JSONArray().put("none"))
+                        .put("patch", false)
+                        .put("assets", false)
+                        .put("p2p", false)
+                    )
+                if (roomPassword.isNotBlank()) {
+                    hello.put("room_password", roomPassword)
+                }
+                if (token.isNotBlank()) {
+                    hello.put("token", token)
+                }
+                Log.i(TAG, "sync local identity room=$roomId tokenPresent=${token.isNotBlank()}")
+                webSocket.send(hello.toString())
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                val message = runCatching { JSONObject(text) }.getOrNull()
+                when (message?.optString("type")) {
+                    "server.hello" -> {
+                        webSocket.close(1000, "local identity synced")
+                        runOnUiThread {
+                            if (targetSyncId.isNotBlank()) {
+                                setStatusMessage("本机 ID 已同步；当前仍连接目标 ID")
+                            }
+                        }
+                    }
+                    "error" -> {
+                        val error = message.optString("message", "服务器拒绝本机 ID")
+                        webSocket.close(1008, error)
+                        runOnUiThread {
+                            setStatusMessage("本机 ID 同步失败：$error")
+                        }
+                    }
+                }
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (localIdentitySocket === webSocket) {
+                    localIdentitySocket = null
+                }
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.w(TAG, "sync local identity failed http=${response?.code}", t)
+                if (localIdentitySocket === webSocket) {
+                    localIdentitySocket = null
+                }
+                runOnUiThread {
+                    setStatusMessage("本机 ID 同步失败：${t.message ?: "连接失败"}")
+                }
+            }
+        })
     }
 
     private fun maybeStartNativeUdpProbe(msg: JSONObject) {
@@ -1355,6 +1491,7 @@ class MainActivity : Activity() {
         when (messageType) {
             "server.hello" -> {
                 syncProtocol = SyncProtocol.REMOTE
+                updateConnectionLight()
                 remoteRev = msg.optLong("rev", remoteRev)
                 maybeStartNativeUdpProbe(msg)
                 maybeStartP2P(msg.optJSONArray("peers"))
@@ -1370,6 +1507,7 @@ class MainActivity : Activity() {
             "remote.edit" -> {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
+                if (msg.optString("device_id") == deviceId) return
                 if (rememberRemoteEdit(msg.optString("device_id"), msg.optLong("seq", -1L))) return
                 applyRemotePayload(msg.optJSONObject("payload"))
                 setStatusMessage("收到远端修改")
@@ -1377,6 +1515,7 @@ class MainActivity : Activity() {
             "remote.patch" -> {
                 syncProtocol = SyncProtocol.REMOTE
                 remoteRev = msg.optLong("rev", remoteRev)
+                if (msg.optString("device_id") == deviceId) return
                 if (rememberRemoteEdit(msg.optString("device_id"), msg.optLong("seq", -1L))) return
                 if (!applyRemotePatch(msg.optJSONObject("patch"))) {
                     requestRemoteState()
@@ -1417,11 +1556,13 @@ class MainActivity : Activity() {
             }
             "content" -> {
                 syncProtocol = SyncProtocol.LEGACY
+                updateConnectionLight()
                 applyRemoteText(legacyHtmlToText(msg.optString("data", "")))
                 setStatusMessage("局域网同步已连接")
             }
             "clients" -> {
                 syncProtocol = SyncProtocol.LEGACY
+                updateConnectionLight()
                 val count = msg.optInt("count", 1)
                 setStatusMessage(if (count >= 2) "手机与电脑已连接" else "已连接，等待电脑")
             }
@@ -1699,38 +1840,71 @@ class MainActivity : Activity() {
                 }
             }
         }
+        setRemoteControlsEnabled(remoteEnabled, hostInput, portInput, tokenInput)
         panel.addView(collapsibleMenuSection("输入") { content ->
             content.addView(settingRow("字体大小", fontSizeControl()))
             content.addView(settingRow("字体", fontFamilyControl()))
         })
         panel.addView(menuDivider())
-        panel.addView(collapsibleMenuSection("连接") { content ->
-            content.addView(settingRow("远程服务器", remoteSwitch))
-            content.addView(settingRow("IP/域名", hostInput))
-            content.addView(settingRow("端口", portInput))
-            content.addView(menuSubSection("本机"))
+        panel.addView(collapsibleMenuSection("本机 ID") { content ->
             content.addView(settingRow("ID", localIdInput))
             content.addView(settingRow("Password", localPasswordInput))
-            content.addView(menuSubSection("目标设备"))
-            content.addView(settingRow("ID", targetIdInput))
-            content.addView(settingRow("Password", targetPasswordInput))
-            content.addView(settingRow("Token", tokenInput))
             content.addView(menuActions(
-                menuAction("更新连接", selected = true) {
-                    saveMenuServerInputs()
+                menuAction("保存并同步", selected = true) {
+                    saveMenuLocalIdentity()
                     hideKeyboard()
                 }
             ))
+        })
+        panel.addView(menuDivider())
+        panel.addView(collapsibleMenuSection("目标 ID") { content ->
+            content.addView(settingRow("ID", targetIdInput))
+            content.addView(settingRow("Password", targetPasswordInput))
             content.addView(menuActions(
+                menuAction("连接目标", selected = true) {
+                    saveMenuTargetIdentity()
+                    hideKeyboard()
+                },
                 menuAction("扫一扫连接") {
                     dismissMenuPanel { startQrScan() }
                 },
                 menuAction("清除目标") {
                     clearTargetCredentials(targetIdInput, targetPasswordInput)
+                }
+            ))
+        })
+        panel.addView(menuDivider())
+        panel.addView(collapsibleMenuSection("服务器配置", initiallyExpanded = false) { content ->
+            content.addView(settingRow("远程服务器", remoteSwitch))
+            content.addView(settingRow("IP/域名", hostInput))
+            content.addView(settingRow("端口", portInput))
+            content.addView(settingRow("Token", tokenInput))
+            content.addView(menuActions(
+                menuAction("更新服务器", selected = true) {
+                    saveMenuServerInputs()
+                    hideKeyboard()
                 },
                 menuAction("清除服务器") {
                     clearServer(hostInput, portInput, tokenInput)
                     remoteSwitch.isChecked = false
+                }
+            ))
+            content.addView(menuSubSection("导出远程服务器"))
+            content.addView(menuActions(
+                menuAction("导出文件") {
+                    exportRemoteServerConfigToFile()
+                },
+                menuAction("导出二维码") {
+                    showRemoteServerConfigQr()
+                }
+            ))
+            content.addView(menuSubSection("导入远程服务器"))
+            content.addView(menuActions(
+                menuAction("导入文件") {
+                    importRemoteServerConfigFromFile()
+                },
+                menuAction("扫码导入") {
+                    dismissMenuPanel { startQrScan(QrScanMode.IMPORT_REMOTE_SERVER) }
                 }
             ))
         })
@@ -1918,8 +2092,8 @@ class MainActivity : Activity() {
 
         val arrow = TextView(this).apply {
             text = if (initiallyExpanded) "-" else "+"
-            setTextColor(mutedTextColor())
-            textSize = 16f
+            setTextColor(primaryTextColor())
+            textSize = 18f
             gravity = Gravity.CENTER
         }
         val header = LinearLayout(this).apply {
@@ -1930,10 +2104,10 @@ class MainActivity : Activity() {
             setPadding(dp(4), dp(10), dp(2), dp(8))
             addView(TextView(this@MainActivity).apply {
                 text = textValue
-                setTextColor(mutedTextColor())
-                textSize = 12f
+                setTextColor(primaryTextColor())
+                textSize = 16f
                 typeface = Typeface.DEFAULT_BOLD
-                letterSpacing = 0.04f
+                letterSpacing = 0f
             }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
             addView(arrow, LinearLayout.LayoutParams(dp(28), dp(28)))
             setOnClickListener {
@@ -2335,6 +2509,279 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun buildRemoteServerConfigJson(config: RemoteServerConfig): JSONObject {
+        return JSONObject()
+            .put("type", "syncinput.remote-server")
+            .put("v", 1)
+            .put("server", config.server)
+            .put("host", config.host)
+            .put("port", config.port)
+            .put("access_token", config.accessToken)
+            .put("exported_at", System.currentTimeMillis())
+    }
+
+    private fun buildRemoteServerConfigUri(config: RemoteServerConfig): String {
+        return Uri.Builder()
+            .scheme("syncinput")
+            .authority("server")
+            .appendQueryParameter("v", "1")
+            .appendQueryParameter("server", config.server)
+            .appendQueryParameter("host", config.host)
+            .appendQueryParameter("port", config.port)
+            .appendQueryParameter("access_token", config.accessToken)
+            .build()
+            .toString()
+    }
+
+    private fun exportRemoteServerConfigToFile() {
+        val config = currentRemoteServerConfig() ?: return
+        pendingRemoteServerExportText = buildRemoteServerConfigJson(config).toString(2)
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, "syncinput-remote-server.json")
+        }
+        try {
+            startActivityForResult(intent, REQUEST_EXPORT_REMOTE_SERVER_FILE)
+        } catch (err: Exception) {
+            pendingRemoteServerExportText = null
+            Log.w(TAG, "open remote server export picker failed", err)
+            setStatusMessage("无法打开文件导出")
+        }
+    }
+
+    private fun handleExportRemoteServerFileResult(resultCode: Int, data: Intent?) {
+        val text = pendingRemoteServerExportText
+        pendingRemoteServerExportText = null
+        if (resultCode != RESULT_OK || data?.data == null || text == null) {
+            setStatusMessage("服务器配置导出已取消")
+            return
+        }
+        try {
+            contentResolver.openOutputStream(data.data!!)?.use { stream ->
+                OutputStreamWriter(stream, StandardCharsets.UTF_8).use { writer ->
+                    writer.write(text)
+                }
+            } ?: error("openOutputStream returned null")
+            setStatusMessage("服务器配置文件已导出")
+        } catch (err: Exception) {
+            Log.w(TAG, "write remote server export failed", err)
+            setStatusMessage("服务器配置导出失败")
+        }
+    }
+
+    private fun importRemoteServerConfigFromFile() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        try {
+            startActivityForResult(intent, REQUEST_IMPORT_REMOTE_SERVER_FILE)
+        } catch (err: Exception) {
+            Log.w(TAG, "open remote server import picker failed", err)
+            setStatusMessage("无法打开文件导入")
+        }
+    }
+
+    private fun handleImportRemoteServerFileResult(resultCode: Int, data: Intent?) {
+        if (resultCode != RESULT_OK || data?.data == null) {
+            setStatusMessage("服务器配置导入已取消")
+            return
+        }
+        try {
+            val text = contentResolver.openInputStream(data.data!!)?.use { stream ->
+                stream.bufferedReader(StandardCharsets.UTF_8).use { reader -> reader.readText() }
+            } ?: error("openInputStream returned null")
+            importRemoteServerConfigText(text)
+        } catch (err: Exception) {
+            Log.w(TAG, "read remote server import failed", err)
+            setStatusMessage("服务器配置读取失败")
+        }
+    }
+
+    private fun showRemoteServerConfigQr() {
+        val config = currentRemoteServerConfig() ?: return
+        dismissMenuPanel(animated = false)
+        val dialog = Dialog(this)
+        val qrSize = dp(238)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(24), dp(24), dp(20))
+            background = drawerBackground(menuColor(), dp(22).toFloat())
+            addView(TextView(this@MainActivity).apply {
+                text = "远程服务器"
+                setTextColor(primaryTextColor())
+                textSize = 20f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ))
+            addView(ImageView(this@MainActivity).apply {
+                setImageBitmap(makeQrBitmap(buildRemoteServerConfigUri(config), qrSize))
+                adjustViewBounds = true
+                background = roundedStrokeBackground(Color.WHITE, dp(14).toFloat(), subtleBorderColor())
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+            }, LinearLayout.LayoutParams(qrSize, qrSize).apply {
+                topMargin = dp(18)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = displayServer(config.server)
+                setTextColor(mutedTextColor())
+                textSize = 13f
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(14)
+            })
+            addView(menuAction("关闭") { dialog.dismiss() }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(42)
+            ).apply {
+                topMargin = dp(16)
+            })
+        }
+        dialog.setContentView(content)
+        dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+        dialog.show()
+    }
+
+    private fun makeQrBitmap(value: String, size: Int): Bitmap {
+        val matrix = MultiFormatWriter().encode(value, BarcodeFormat.QR_CODE, size, size)
+        val pixels = IntArray(size * size)
+        for (y in 0 until size) {
+            for (x in 0 until size) {
+                pixels[y * size + x] = if (matrix[x, y]) Color.BLACK else Color.WHITE
+            }
+        }
+        return Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, size, 0, 0, size, size)
+        }
+    }
+
+    private fun currentRemoteServerConfig(): RemoteServerConfig? {
+        val parsedCurrent = parseServer(serverUrl)
+        val hostRaw = menuHostInput?.text?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: parsedCurrent?.host.orEmpty()
+        val portRaw = menuPortInput?.text?.toString()?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: parsedCurrent?.port.orEmpty()
+        val tokenRaw = menuTokenInput?.text?.toString()?.trim() ?: accessToken
+        if (hostRaw.isBlank()) {
+            setStatusMessage("服务器地址为空")
+            return null
+        }
+        if (portRaw.isNotBlank()) {
+            val portNumber = portRaw.toIntOrNull()
+            if (portNumber == null || portNumber !in 1..65535) {
+                setStatusMessage("端口无效")
+                return null
+            }
+        }
+        val parsed = if (hostRaw.contains("://") || hostRaw.contains("/")) {
+            parseServer(hostRaw)
+        } else {
+            parseServer("http://$hostRaw${if (portRaw.isNotBlank()) ":$portRaw" else ""}")
+        }
+        if (parsed == null) {
+            setStatusMessage("服务器地址无效")
+            return null
+        }
+        return RemoteServerConfig(parsed.url, parsed.host, parsed.port, tokenRaw)
+    }
+
+    private fun importRemoteServerConfigText(raw: String) {
+        val config = parseRemoteServerConfig(raw)
+        if (config == null) {
+            setStatusMessage("服务器配置格式无效")
+            return
+        }
+        applyRemoteServerConfig(config)
+    }
+
+    private fun parseRemoteServerConfig(raw: String): RemoteServerConfig? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("syncinput://", ignoreCase = true)) {
+            val uri = Uri.parse(trimmed)
+            if (!uri.host.equals("server", ignoreCase = true) &&
+                !uri.host.equals("connect", ignoreCase = true)
+            ) return null
+            return remoteServerConfigFromValues(
+                uri.getQueryParameter("server") ?: uri.getQueryParameter("url"),
+                uri.getQueryParameter("host") ?: uri.getQueryParameter("ip"),
+                uri.getQueryParameter("port"),
+                uri.getQueryParameter("access_token") ?: uri.getQueryParameter("token")
+            )
+        }
+        return try {
+            val json = JSONObject(trimmed)
+            val type = json.optString("type")
+            if (type.isNotBlank() &&
+                type != "syncinput.remote-server" &&
+                type != "syncinput.remote_server"
+            ) return null
+            remoteServerConfigFromValues(
+                json.optString("server").ifBlank { json.optString("url") },
+                json.optString("host").ifBlank { json.optString("ip") },
+                json.optString("port"),
+                json.optString("access_token").ifBlank { json.optString("token") }
+            )
+        } catch (_: JSONException) {
+            parseServer(trimmed)?.let {
+                RemoteServerConfig(it.url, it.host, it.port, it.token.orEmpty())
+            }
+        }
+    }
+
+    private fun remoteServerConfigFromValues(
+        serverRaw: String?,
+        hostRaw: String?,
+        portRaw: String?,
+        tokenRaw: String?
+    ): RemoteServerConfig? {
+        val server = serverRaw?.trim().orEmpty()
+        val host = hostRaw?.trim().orEmpty()
+        val port = portRaw?.trim().orEmpty()
+        val parsed = when {
+            server.isNotBlank() -> parseServer(server)
+            host.isNotBlank() -> {
+                if (port.isNotBlank() && port.toIntOrNull()?.let { it !in 1..65535 } != false) {
+                    null
+                } else {
+                    parseServer("http://$host${if (port.isNotBlank()) ":$port" else ""}")
+                }
+            }
+            else -> null
+        } ?: return null
+        return RemoteServerConfig(parsed.url, parsed.host, parsed.port, tokenRaw?.trim().orEmpty())
+    }
+
+    private fun applyRemoteServerConfig(config: RemoteServerConfig) {
+        serverUrl = config.server
+        accessToken = config.accessToken
+        remoteEnabled = true
+        prefs.edit()
+            .putString(KEY_SERVER_URL, serverUrl)
+            .putString(KEY_ACCESS_TOKEN, accessToken)
+            .putBoolean(KEY_REMOTE_ENABLED, true)
+            .apply()
+        menuHostInput?.setText(config.host)
+        menuPortInput?.setText(config.port)
+        menuTokenInput?.setText(config.accessToken)
+        subtitleText.text = subtitleLabel()
+        setStatusMessage("远程服务器配置已导入")
+        startTucaoCycle(false)
+        connectSync()
+    }
+
     private fun saveMenuServerInputs() {
         val hostInput = menuHostInput ?: return
         val portInput = menuPortInput ?: return
@@ -2358,6 +2805,59 @@ class MainActivity : Activity() {
             targetIdInput,
             targetPasswordInput
         )
+    }
+
+    private fun saveMenuLocalIdentity() {
+        val localIdInput = menuLocalIdInput ?: return
+        val localPasswordInput = menuLocalPasswordInput ?: return
+        if (!saveLocalCredentials(
+                localIdInput.text?.toString().orEmpty(),
+                localPasswordInput.text?.toString().orEmpty(),
+                localIdInput,
+                localPasswordInput
+            )
+        ) {
+            return
+        }
+        subtitleText.text = subtitleLabel()
+        startTucaoCycle(false)
+        if (remoteEnabled && serverUrl.isNotBlank()) {
+            setStatusMessage("本机 ID 已保存，正在同步到服务器")
+            if (targetSyncId.isNotBlank()) {
+                syncLocalIdentityToServer()
+            }
+            connectSync()
+        } else {
+            setStatusMessage("本机 ID 已保存")
+        }
+    }
+
+    private fun saveMenuTargetIdentity() {
+        val targetIdInput = menuTargetIdInput ?: return
+        val targetPasswordInput = menuTargetPasswordInput ?: return
+        if (!saveTargetCredentials(
+                targetIdInput.text?.toString().orEmpty(),
+                targetPasswordInput.text?.toString().orEmpty(),
+                targetIdInput,
+                targetPasswordInput
+            )
+        ) {
+            return
+        }
+        subtitleText.text = subtitleLabel()
+        startTucaoCycle(false)
+        if (remoteEnabled && serverUrl.isNotBlank()) {
+            setStatusMessage(
+                if (targetSyncId.isBlank()) {
+                    "目标 ID 已清空，正在连接本机 ID"
+                } else {
+                    "正在连接目标 ID"
+                }
+            )
+            connectSync()
+        } else {
+            setStatusMessage("目标 ID 已保存")
+        }
     }
 
     private fun saveServerInputs(
@@ -2442,6 +2942,63 @@ class MainActivity : Activity() {
         setStatusMessage(statusLabel())
         startTucaoCycle(false)
         connectSync()
+    }
+
+    private fun saveLocalCredentials(
+        localIdRaw: String,
+        localPasswordRaw: String,
+        localIdInput: EditText? = null,
+        localPasswordInput: EditText? = null
+    ): Boolean {
+        val normalizedLocalId = normalizeRoomId(localIdRaw)
+        if (normalizedLocalId == null) {
+            setStatusMessage("本机 ID 无效")
+            return false
+        }
+        val normalizedLocalPassword = localPasswordRaw.trim()
+        if (normalizedLocalPassword.isEmpty()) {
+            setStatusMessage("本机密码不能为空")
+            return false
+        }
+
+        localSyncId = normalizedLocalId
+        localSyncPassword = normalizedLocalPassword
+        prefs.edit()
+            .putString(KEY_ROOM_ID, localSyncId)
+            .putString(KEY_ROOM_PASSWORD, localSyncPassword)
+            .apply()
+        syncCredentialInput(localIdInput, localSyncId)
+        syncCredentialInput(localPasswordInput, localSyncPassword)
+        return true
+    }
+
+    private fun saveTargetCredentials(
+        targetIdRaw: String,
+        targetPasswordRaw: String,
+        targetIdInput: EditText? = null,
+        targetPasswordInput: EditText? = null
+    ): Boolean {
+        val targetIdTrimmed = targetIdRaw.trim()
+        val normalizedTargetId = if (targetIdTrimmed.isEmpty()) "" else normalizeRoomId(targetIdTrimmed)
+        if (normalizedTargetId == null) {
+            setStatusMessage("目标 ID 无效")
+            return false
+        }
+        val normalizedTargetPassword = targetPasswordRaw.trim()
+        if (normalizedTargetId.isNotEmpty() && normalizedTargetPassword.isEmpty()) {
+            setStatusMessage("目标密码不能为空")
+            return false
+        }
+
+        targetSyncId = normalizedTargetId
+        targetSyncPassword = if (targetSyncId.isEmpty()) "" else normalizedTargetPassword
+        prefs.edit()
+            .putString(KEY_TARGET_ROOM_ID, targetSyncId)
+            .putString(KEY_TARGET_ROOM_PASSWORD, targetSyncPassword)
+            .apply()
+        syncCredentialInput(targetIdInput, targetSyncId)
+        syncCredentialInput(targetPasswordInput, targetSyncPassword)
+        return true
     }
 
     private fun saveRoomCredentials(
@@ -2588,6 +3145,7 @@ class MainActivity : Activity() {
         statusText.setTextColor(Color.rgb(250, 127, 81))
         tintImageButtons(root, primaryTextColor())
         if (::themeButton.isInitialized) themeButton.clearColorFilter()
+        updateConnectionLight()
     }
 
     private fun expandInput() {
@@ -2693,6 +3251,7 @@ class MainActivity : Activity() {
 
     private fun tintImageButtons(view: View, color: Int) {
         if (::themeButton.isInitialized && view === themeButton) return
+        if (::connectionLightButton.isInitialized && view === connectionLightButton) return
         if (view is ImageButton) view.setColorFilter(color)
         if (view is ViewGroup) {
             for (index in 0 until view.childCount) {
@@ -2811,6 +3370,13 @@ class MainActivity : Activity() {
         val text: String
     )
 
+    private data class RemoteServerConfig(
+        val server: String,
+        val host: String,
+        val port: String,
+        val accessToken: String
+    )
+
     private open class SimpleSdpObserver : SdpObserver {
         override fun onCreateSuccess(desc: SessionDescription?) = Unit
         override fun onSetSuccess() = Unit
@@ -2822,6 +3388,11 @@ class MainActivity : Activity() {
         UNKNOWN,
         REMOTE,
         LEGACY
+    }
+
+    private enum class QrScanMode {
+        CONNECT,
+        IMPORT_REMOTE_SERVER
     }
 
     private companion object {
@@ -2851,6 +3422,8 @@ class MainActivity : Activity() {
         const val PANEL_ANIM_MS = 360L
         const val MENU_ANIM_MS = 240L
         const val SECTION_ANIM_MS = 180L
+        const val REQUEST_EXPORT_REMOTE_SERVER_FILE = 7101
+        const val REQUEST_IMPORT_REMOTE_SERVER_FILE = 7102
         const val UDP_CONTROL_MAX_BYTES = 16 * 1024
         const val UDP_PROBE_TIMEOUT_MS = 4000
         const val UDP_LISTEN_TIMEOUT_MS = 30000

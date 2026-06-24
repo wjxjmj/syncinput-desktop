@@ -227,7 +227,9 @@ impl Rooms {
             let recipients = room
                 .clients
                 .iter()
-                .filter(|client| client.client_id != source_client_id)
+                .filter(|client| {
+                    client.client_id != source_client_id && client.device_id != source_device_id
+                })
                 .map(|client| client.tx.clone())
                 .collect::<Vec<_>>();
             let store = StoredRoom {
@@ -307,7 +309,9 @@ impl Rooms {
             let recipients = room
                 .clients
                 .iter()
-                .filter(|client| client.client_id != source_client_id)
+                .filter(|client| {
+                    client.client_id != source_client_id && client.device_id != source_device_id
+                })
                 .map(|client| (client.tx.clone(), client.supports_patch))
                 .collect::<Vec<_>>();
             let patch_message = remote_patch(room_id, source_device_id, seq, rev, patch);
