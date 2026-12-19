@@ -340,7 +340,7 @@
 
 <div class="overlay hidden" id="overlay">
   <div class="qr-card">
-    <img id="qr-img" src="/qr" width="240" height="240" alt="QR">
+    <img id="qr-img" width="240" height="240" alt="QR">
     <p id="qr-url"></p>
     <p class="qr-hint">手机扫描二维码即可连接</p>
   </div>
@@ -358,6 +358,7 @@ const themeBtn = document.getElementById("theme-btn");
 let syncing = false;
 let debounceTimer = null;
 let ws = null;
+let reconnectTimer;
 let wsProtocol = "legacy";
 let remoteRev = 0;
 let syncSeq = 0;
@@ -396,7 +397,8 @@ if (!window.ipc) {
 
 // load config injected by server
 const CONFIG = __SYNCINPUT_CONFIG__;
-const LOCAL_SERVER = "__SYNCINPUT_IP__";
+let localServer = "__SYNCINPUT_IP__";
+let lanPort = null;
 
 // settings menu
 const menuBtn = document.getElementById("menu-btn");
@@ -457,21 +459,47 @@ function normalizeSyncId(value) {
   return /^[A-Za-z0-9_-]{1,128}$/.test(normalized) ? normalized : "";
 }
 
+function currentSyncId() {
+  const id = normalizeSyncId(setSyncId.value) || normalizeSyncId(CONFIG.sync_id) || "default";
+  if (setSyncId.value !== id) setSyncId.value = id;
+  return id;
+}
+
+function currentSyncPassword() {
+  const password = (setSyncPassword.value || "").trim() || (CONFIG.sync_password || "");
+  if (!setSyncPassword.value && password) setSyncPassword.value = password;
+  return password;
+}
+
+function buildQrPayload() {
+  if (!remoteEnabledNow()) return `http://${localServer}`;
+  const params = new URLSearchParams();
+  params.set("server", setRemoteServer.value.trim());
+  params.set("id", currentSyncId());
+  const password = currentSyncPassword();
+  if (password) params.set("password", password);
+  const token = setRemoteToken.value.trim();
+  if (token) params.set("token", token);
+  return `syncinput://connect?${params.toString()}`;
+}
+
 function updateServerDisplay() {
   if (setRemoteEnabled.checked) {
     txtIp.textContent = displayServer(setRemoteServer.value);
     ipWrap.title = "远程服务器";
   } else {
-    txtIp.textContent = LOCAL_SERVER;
+    txtIp.textContent = localServer || "局域网未连接";
     ipWrap.title = "点击显示二维码";
   }
 }
 
-const storedRemoteEnabled = localStorage.getItem("remoteEnabled");
-const storedRemoteServer = localStorage.getItem("remoteServer");
-const storedRemoteToken = localStorage.getItem("remoteToken");
-const storedSyncId = localStorage.getItem("syncId");
-const storedSyncPassword = localStorage.getItem("syncPassword");
+// Desktop settings persist in config.json independently of the WebView origin.
+const storedSetting = key => window.ipc ? null : localStorage.getItem(key);
+const storedRemoteEnabled = storedSetting("remoteEnabled");
+const storedRemoteServer = storedSetting("remoteServer");
+const storedRemoteToken = storedSetting("remoteToken");
+const storedSyncId = storedSetting("syncId");
+const storedSyncPassword = storedSetting("syncPassword");
 setRemoteEnabled.checked = storedRemoteEnabled !== null ? storedRemoteEnabled === "true" : Boolean(CONFIG.remote_enabled);
 setRemoteServer.value = storedRemoteServer !== null ? storedRemoteServer : (CONFIG.remote_server || "");
 setRemoteToken.value = storedRemoteToken !== null && storedRemoteToken !== "" ? storedRemoteToken : (CONFIG.remote_token || "");
@@ -483,8 +511,7 @@ setRemoteEnabled.onchange = () => {
   setRemoteServer.disabled = !setRemoteEnabled.checked;
   setRemoteToken.disabled = !setRemoteEnabled.checked;
   saveSetting("remoteEnabled", String(setRemoteEnabled.checked));
-  updateServerDisplay();
-  reconnect();
+  selectMode();
 };
 setRemoteServer.onchange = () => {
   setRemoteServer.value = setRemoteServer.value.trim();
@@ -946,10 +973,12 @@ document.getElementById("title-bar").addEventListener("dblclick", e => {
 // QR code overlay
 ipWrap.onclick = (e) => {
   e.stopPropagation();
-  document.getElementById("qr-img").src = `/qr?t=${Date.now()}`;
+  if (setRemoteEnabled.checked ? !remoteEnabledNow() : !localServer) return;
+  const qrPayload = buildQrPayload();
+  document.getElementById("qr-img").src = `/qr?data=${encodeURIComponent(qrPayload)}&t=${Date.now()}`;
   document.getElementById("qr-url").textContent = remoteEnabledNow()
-    ? `${txtIp.textContent} / ID ${setSyncId.value}`
-    : txtIp.textContent;
+    ? `${txtIp.textContent} / ID ${currentSyncId()}`
+    : qrPayload;
   document.getElementById("overlay").classList.remove("hidden");
 };
 document.getElementById("overlay").onclick = e => {
@@ -969,7 +998,8 @@ function remoteWsUrl(server) {
   return url.toString();
 }
 
-function reconnect() {
+function disconnect() {
+  clearTimeout(reconnectTimer);
   if (ws) {
     ws.onclose = null;
     try { ws.close(); } catch {}
@@ -977,7 +1007,39 @@ function reconnect() {
   }
   dotServer.className = "dot";
   dotPhone.className = "dot";
-  setTimeout(connect, 80);
+  resetP2P();
+}
+
+function reconnect() {
+  disconnect();
+  reconnectTimer = setTimeout(connect, 80);
+}
+
+async function selectMode() {
+  disconnect();
+  const lan = !setRemoteEnabled.checked;
+  if (window.ipc && (lan || lanPort !== null)) {
+    setRemoteEnabled.disabled = true;
+    try {
+      const resp = await fetch("/lan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(lan)
+      });
+      if (!resp.ok) throw new Error(await resp.text());
+      const info = await resp.json();
+      lanPort = info?.port ?? null;
+      localServer = info?.address || "";
+    } catch (err) {
+      txtIp.textContent = "局域网切换失败";
+      ipWrap.title = String(err);
+      return;
+    } finally {
+      setRemoteEnabled.disabled = false;
+    }
+  }
+  updateServerDisplay();
+  connect();
 }
 
 function sendRemoteHello() {
@@ -1444,7 +1506,7 @@ async function handlePeerSignal(msg) {
 }
 
 function connect() {
-  wsProtocol = remoteEnabledNow() ? "remote" : "legacy";
+  wsProtocol = setRemoteEnabled.checked ? "remote" : "legacy";
   remoteRev = 0;
   pendingSends.clear();
   forceNextFullSync = false;
@@ -1452,16 +1514,28 @@ function connect() {
   seenRemoteEdits.clear();
   lastNativeUdpProbeKey = "";
   resetP2P();
-  let wsUrl = `ws://${location.host}/ws`;
+  let wsUrl;
   if (wsProtocol === "remote") {
+    if (!remoteEnabledNow()) {
+      txtPhone.textContent = "请填写远程服务器地址";
+      return;
+    }
     try {
       wsUrl = remoteWsUrl(setRemoteServer.value);
     } catch {
-      wsProtocol = "legacy";
-      copyStatus.textContent = "remote server invalid";
+      txtPhone.textContent = "远程服务器地址无效";
+      return;
     }
+  } else {
+    if (window.ipc && !lanPort) return;
+    wsUrl = window.ipc ? `ws://127.0.0.1:${lanPort}/ws` : `ws://${location.host}/ws`;
   }
-  ws = new WebSocket(wsUrl);
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch {
+    txtPhone.textContent = "连接地址无效";
+    return;
+  }
 
   ws.onopen = () => {
     dotServer.className = "dot on";
@@ -1477,7 +1551,7 @@ function connect() {
     if (!(wsProtocol === "remote" && Date.now() - remoteLastErrorAt < 5000)) {
       txtPhone.textContent = "已断开";
     }
-    setTimeout(connect, 2000);
+    reconnectTimer = setTimeout(connect, 2000);
   };
 
   ws.onmessage = e => {
@@ -1662,7 +1736,7 @@ function insertAtCursor(node) {
   }
 }
 
-connect();
+selectMode();
 
 // middle-click on editor to select-all and copy
 editor.addEventListener("auxclick", e => {

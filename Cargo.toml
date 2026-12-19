@@ -8,6 +8,7 @@ tao = "0.33"
 wry = "0.53"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 syncinput-transport = { path = "transport", default-features = false }

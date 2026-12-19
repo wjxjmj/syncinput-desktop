@@ -1,19 +1,20 @@
 #![windows_subsystem = "windows"]
 
 use fs2::FileExt;
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket as StdUdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket as StdUdpSocket};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arboard::Clipboard;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Json, State};
+use axum::extract::{Json, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse};
 use axum::routing::{get, post};
@@ -31,8 +32,9 @@ use tao::event::WindowEvent;
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::WindowBuilder;
-use tokio::sync::{Mutex, RwLock};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::{Mutex, RwLock, watch};
+use tower::ServiceExt;
 use tray_icon::menu::{ContextMenu, Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon as TrayIcon, MouseButton, TrayIconBuilder, TrayIconEvent};
 
@@ -217,6 +219,8 @@ fn remote_qr_url(cfg: &Config, remote_server: &str) -> String {
     url
 }
 
+const START_IN_TRAY: &str = "--tray";
+
 fn startup_lnk_path() -> PathBuf {
     let base = std::env::var("APPDATA")
         .map(PathBuf::from)
@@ -228,7 +232,8 @@ fn set_auto_start(enable: bool) {
     let path = startup_lnk_path();
     if enable {
         if let Ok(exe) = std::env::current_exe() {
-            if let Ok(lnk) = mslnk::ShellLink::new(exe) {
+            if let Ok(mut lnk) = mslnk::ShellLink::new(exe) {
+                lnk.set_arguments(Some(START_IN_TRAY.into()));
                 let _ = lnk.create_lnk(&path);
             }
         }
@@ -243,6 +248,7 @@ struct Client {
 }
 
 struct AppState {
+    shutdown: watch::Receiver<()>,
     content: RwLock<String>,
     clients: RwLock<Vec<Client>>,
     next_id: AtomicU64,
@@ -295,24 +301,49 @@ async fn sun_handler() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "image/png")], bytes.as_slice())
 }
 
-async fn qr_handler() -> impl IntoResponse {
-    let cfg = load_config();
-    let remote = cfg.remote_server.trim();
-    let url = if cfg.remote_enabled && !remote.is_empty() {
-        remote_qr_url(&cfg, remote)
+async fn qr_handler(
+    State(lan_port): State<Option<u16>>,
+    Query(params): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    let url = if let Some(data) = params
+        .get("data")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        data.to_owned()
+    } else if let Some(port) = lan_port {
+        format!("http://{}:{port}", local_ip())
     } else {
-        format!("http://{}:5200", local_ip())
+        let cfg = load_config();
+        remote_qr_url(&cfg, cfg.remote_server.trim())
     };
-    let code = QrCode::new(url.as_bytes()).unwrap();
-    let svg = code.render::<svg::Color>().build();
-    ([(header::CONTENT_TYPE, "image/svg+xml")], svg)
+    if url.len() > 2048 {
+        return (StatusCode::BAD_REQUEST, "QR data is too long").into_response();
+    }
+    match QrCode::new(url.as_bytes()) {
+        Ok(code) => {
+            let svg = code.render::<svg::Color>().build();
+            ([(header::CONTENT_TYPE, "image/svg+xml")], svg).into_response()
+        }
+        Err(_) => (StatusCode::BAD_REQUEST, "Invalid QR data").into_response(),
+    }
 }
 
-async fn index() -> impl IntoResponse {
-    let ip = local_ip();
-    let config = load_config();
+async fn index(State(lan_port): State<Option<u16>>) -> impl IntoResponse {
+    let mut config = load_config();
+    let address = if let Some(port) = lan_port {
+        // Browsers joining the LAN must not receive the desktop's remote credentials.
+        config.remote_enabled = false;
+        config.remote_server.clear();
+        config.remote_token.clear();
+        config.sync_id.clear();
+        config.sync_password.clear();
+        format!("{}:{port}", local_ip())
+    } else {
+        String::new()
+    };
     let html = include_str!("../templates/index.html")
-        .replace("__SYNCINPUT_IP__", &format!("{}:5200", ip))
+        .replace("__SYNCINPUT_IP__", &address)
         .replace("__SYNCINPUT_VERSION__", env!("CARGO_PKG_VERSION"))
         .replace(
             "__SYNCINPUT_CONFIG__",
@@ -443,10 +474,11 @@ impl UdpTransportManager {
             .map_err(|err| err.to_string())?;
 
         let mut buf = vec![0_u8; DEFAULT_MAX_CONTROL_BYTES];
-        let (size, _source) = tokio::time::timeout(Duration::from_secs(4), socket.recv_from(&mut buf))
-            .await
-            .map_err(|_| "UDP probe timed out".to_owned())?
-            .map_err(|err| err.to_string())?;
+        let (size, _source) =
+            tokio::time::timeout(Duration::from_secs(4), socket.recv_from(&mut buf))
+                .await
+                .map_err(|_| "UDP probe timed out".to_owned())?
+                .map_err(|err| err.to_string())?;
 
         match decode_control(&buf[..size], DEFAULT_MAX_CONTROL_BYTES)? {
             ControlMessage::NatProbeOk(ok) => {
@@ -516,9 +548,11 @@ impl UdpTransportManager {
                 if manager.generation.load(Ordering::Relaxed) != session.generation {
                     break;
                 }
-                let received =
-                    tokio::time::timeout(Duration::from_secs(30), session.socket.recv_from(&mut buf))
-                        .await;
+                let received = tokio::time::timeout(
+                    Duration::from_secs(30),
+                    session.socket.recv_from(&mut buf),
+                )
+                .await;
                 let Ok(Ok((size, source))) = received else {
                     continue;
                 };
@@ -599,6 +633,7 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<Arc<AppState>>) ->
 }
 
 async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
+    let mut shutdown = state.shutdown.clone();
     let content = state.content.read().await.clone();
     let init = json!({"type": "content", "data": content}).to_string();
     let _ = socket.send(Message::Text(init.into())).await;
@@ -608,6 +643,7 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
 
     loop {
         tokio::select! {
+            _ = shutdown.changed() => break,
             msg = socket.recv() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
@@ -649,38 +685,85 @@ async fn handle_socket(mut socket: WebSocket, state: Arc<AppState>) {
     state.remove_client(my_id).await;
 }
 
-async fn run_server() {
+fn page_routes(lan_port: Option<u16>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/qr", get(qr_handler))
+        .route("/moon.png", get(moon_handler))
+        .route("/sun.png", get(sun_handler))
+        .with_state(lan_port)
+}
+
+struct LanServer {
+    port: u16,
+    _shutdown: watch::Sender<()>,
+}
+
+async fn start_server() -> std::io::Result<LanServer> {
+    // Windows can reserve whole port ranges. Prefer stable URLs before asking
+    // the OS for a free port, and keep the successful listener open throughout.
+    let addresses = [5200, 15200, 0].map(|port| SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)));
+    let listener = tokio::net::TcpListener::bind(&addresses[..]).await?;
+    let port = listener.local_addr()?.port();
+    let (stop, mut shutdown) = watch::channel(());
     let ws_state = Arc::new(AppState {
+        shutdown: shutdown.clone(),
         content: RwLock::new(String::new()),
         clients: RwLock::new(Vec::new()),
         next_id: AtomicU64::new(0),
     });
 
-    let app = Router::new()
-        .route("/", get(index))
-        .route("/qr", get(qr_handler))
-        .route("/moon.png", get(moon_handler))
-        .route("/sun.png", get(sun_handler))
-        .route("/transport/udp-probe", post(udp_probe_handler))
-        .route("/transport/udp-peer", post(udp_peer_handler))
-        .merge(
-            Router::new()
-                .route("/ws", get(ws_handler))
-                .with_state(ws_state),
-        );
+    let app = page_routes(Some(port)).merge(
+        Router::new()
+            .route("/ws", get(ws_handler))
+            .with_state(ws_state),
+    );
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:5200").await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown.changed().await;
+            })
+            .await
+            .unwrap();
+    });
+    Ok(LanServer {
+        port,
+        _shutdown: stop,
+    })
 }
 
-fn wait_for_port() {
-    let addr = "127.0.0.1:5200".parse().unwrap();
-    for _ in 0..30 {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(200));
+async fn set_lan(
+    State(server): State<Arc<Mutex<Option<LanServer>>>>,
+    Json(enabled): Json<bool>,
+) -> impl IntoResponse {
+    let mut server = server.lock().await;
+    if !enabled {
+        *server = None;
+        return Json(json!(null)).into_response();
     }
+    let lan = match server.as_ref() {
+        Some(lan) => lan,
+        None => match start_server().await {
+            Ok(lan) => server.insert(lan),
+            Err(err) => return (StatusCode::SERVICE_UNAVAILABLE, err.to_string()).into_response(),
+        },
+    };
+    Json(json!({"port": lan.port, "address": format!("{}:{}", local_ip(), lan.port)}))
+        .into_response()
+}
+
+// WebView requests are dispatched in memory. Only an explicit LAN request
+// from the desktop can create a TCP listener.
+fn desktop_routes() -> Router {
+    page_routes(None)
+        .merge(
+            Router::new()
+                .route("/lan", post(set_lan))
+                .with_state(Arc::new(Mutex::new(None))),
+        )
+        .route("/transport/udp-probe", post(udp_probe_handler))
+        .route("/transport/udp-peer", post(udp_peer_handler))
 }
 
 fn local_ip() -> String {
@@ -693,6 +776,7 @@ fn local_ip() -> String {
 }
 
 fn main() {
+    let start_in_tray = std::env::args_os().skip(1).any(|arg| arg == START_IN_TRAY);
     // single-instance guard
     let lock_dir = std::env::var("APPDATA")
         .map(std::path::PathBuf::from)
@@ -705,13 +789,8 @@ fn main() {
         std::process::exit(0);
     }
 
-    std::thread::spawn(|| {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(run_server());
-    });
-
-    wait_for_port();
-
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let desktop = desktop_routes();
     let cfg = load_config();
 
     let (icon_rgba, icon_w, icon_h) = {
@@ -749,6 +828,8 @@ fn main() {
     let event_loop = EventLoop::new();
     let window = Arc::new(
         WindowBuilder::new()
+            .with_visible(!start_in_tray)
+            .with_focused(!start_in_tray)
             .with_decorations(false)
             .with_always_on_top(true)
             .with_window_icon(window_icon)
@@ -765,7 +846,20 @@ fn main() {
     let fd2 = flash_deadline.clone();
     let lc = last_copied.clone();
     let _webview = wry::WebViewBuilder::new()
-        .with_url("http://127.0.0.1:5200")
+        .with_focused(!start_in_tray)
+        .with_asynchronous_custom_protocol("app".into(), move |_, request, responder| {
+            let router = desktop.clone();
+            runtime.spawn(async move {
+                let response = router
+                    .oneshot(request.map(axum::body::Body::from))
+                    .await
+                    .unwrap();
+                let (parts, body) = response.into_parts();
+                let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                responder.respond(axum::http::Response::from_parts(parts, bytes.to_vec()));
+            });
+        })
+        .with_url("app://localhost/")
         .with_devtools(true)
         .with_ipc_handler(move |req| match req.body().as_str() {
             "pin" => {

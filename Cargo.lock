@@ -2717,6 +2717,7 @@ dependencies = [
  "syncinput-transport",
  "tao",
  "tokio",
+ "tower",
  "tray-icon",
  "winresource",
  "wry",
